@@ -77,7 +77,7 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 
 **Stopping a waiting thread.** A reader blocked with no timeout (for example a read loop in its own thread) is released by `deadline-stream-shutdown`, or by `close` (prefer `:abort t` from a thread that is not the writer), called from another thread: it returns end of file within milliseconds on every OS. On Unix `shutdown(2)` wakes `poll()`; on Windows, where a local `shutdown()` does not wake `select()`, every wait also watches a per-stream loopback UDP socket that the shutdown sends one datagram to. No polling slices are needed in the caller.
 
-**TLS.** A `deadline-stream` is not itself a TLS stream. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. On SBCL, cl+ssl's waits respect `sb-sys:with-deadline`, and an expired deadline arrives as an `io-timeout` with operation `:wait` and the `extend-deadline` restart, never as a bare `sb-sys:deadline-timeout` (an earlier `sb-sys:with-deadline` of your own still signals its `deadline-timeout`):
+**TLS.** A `deadline-stream` is not itself a TLS stream. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. On SBCL, cl+ssl's waits respect `sb-sys:with-deadline`, and an expired deadline arrives as an `io-timeout` with operation `:wait` and the `extend-deadline` restart, never as a bare `sb-sys:deadline-timeout` (an earlier `sb-sys:with-deadline` of your own still signals its `deadline-timeout`):
 
 ```lisp
 (stack-io-socket:with-io-deadline (10)
@@ -111,7 +111,7 @@ Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descri
 | `tls-stream-raw` / `tls-stream-ssl-stream` | The `deadline-stream` and the wrapped cl+ssl stream. |
 | `close tls &key abort` | Flush (unless ABORT), one `close_notify` without waiting for the peer's, free the `SSL*`, close RAW. A waiting reader reads end of file. |
 
-At most one reader thread and one writer thread at a time. The handshake itself is cl+ssl's (single thread, bounded by `with-io-deadline` on Unix).
+At most one reader thread and one writer thread at a time. The handshake itself is cl+ssl's (single thread, bounded by `with-io-deadline` on Unix). The SSL calls after it go through cl-stack-ssl's SSL I/O surface (3.5.9.5+), with no cl+ssl internals; an SSL failure other than end of file signals `cl-stack-ssl:ssl-io-error`.
 
 ### Mechanism per platform
 

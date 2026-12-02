@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.3.1"
+  :version "0.3.2"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
@@ -16,7 +16,7 @@
 
 (defsystem "io-socket/tls"
   :description "TLS-STREAM: cl+ssl over a deadline-stream, shared by a reader and a writer thread (SBCL)"
-  :depends-on ("io-socket" "cl-stack-ssl" "cffi" "bordeaux-threads")
+  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.5") "bordeaux-threads")
   :pathname "socket"
   :components ((:file "tls")))
 
