@@ -17,14 +17,31 @@
 ;;;; IO-WRITE-TIMEOUT with the EXTEND-DEADLINE restart), and
 ;;;; DEADLINE-STREAM-SHUTDOWN of the raw stream (or CLOSE of this one) from
 ;;;; another thread wakes them on every OS.
+;;;;
+;;;; The SSL calls are cl-stack-ssl's exported SSL I/O surface (3.5.9.5+), so
+;;;; no cl+ssl internal is used here (io-protocol#14).
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter *required-cl-stack-ssl-symbols*
+    '("SSL-STREAM-HANDLE" "SSL-READ" "SSL-WRITE" "SSL-GET-ERROR" "SSL-SET-MODE"
+      "SSL-SHUTDOWN" "SSL-FREE" "SIGNAL-SSL-IO-ERROR" "CHECK-SSL-IO-SURFACE"
+      "+SSL-ERROR-WANT-READ+" "+SSL-ERROR-WANT-WRITE+" "+SSL-ERROR-ZERO-RETURN+"
+      "+SSL-MODE-ENABLE-PARTIAL-WRITE+" "+SSL-MODE-ACCEPT-MOVING-WRITE-BUFFER+")
+    "What io-socket/tls uses from cl-stack-ssl.")
+  (let* ((package (find-package "CL-STACK-SSL"))
+         (missing (remove-if (lambda (name)
+                               (and package
+                                    (eq :external (nth-value 1 (find-symbol name package)))))
+                             *required-cl-stack-ssl-symbols*)))
+    (when missing
+      (error "io-socket/tls needs cl-stack-ssl 3.5.9.5 or later; it does not export ~
+~{~a~^, ~}" missing))))
+
+;; cl+ssl's stream accessor and the OpenSSL functions are there
+(cl-stack-ssl:check-ssl-io-surface)
 
 (defconstant +tls-buffer-size+ 16384
   "One TLS record of plaintext.")
-
-(defconstant +ssl-error-ssl+ 1)
-(defconstant +ssl-error-want-read+ 2)
-(defconstant +ssl-error-want-write+ 3)
-(defconstant +ssl-error-zero-return+ 6)
 
 (defclass tls-stream (trivial-gray-streams:fundamental-binary-input-stream
                       trivial-gray-streams:fundamental-binary-output-stream)
@@ -63,32 +80,36 @@ handshake with WITH-IO-DEADLINE), in a TLS-STREAM. From then on use only the
 TLS-STREAM: it owns SSL-STREAM and RAW, and CLOSE closes both. RAW's read and
 write timeouts and *IO-DEADLINE* bound its waits."
   (check-type raw deadline-stream)
-  (let ((handle (cl+ssl::ssl-stream-handle ssl-stream)))
+  (let ((handle (cl-stack-ssl:ssl-stream-handle ssl-stream)))
     (unless handle
       (error 'io-socket-error :stream raw :message "the TLS stream is closed"))
     ;; SSL_set_mode(PARTIAL_WRITE | ACCEPT_MOVING_WRITE_BUFFER): a write
     ;; retried after WANT_WRITE may come from a re-pinned buffer.
-    (cl+ssl::ssl-ctrl handle 33 #|SSL_CTRL_MODE|# 3 (cffi:null-pointer))
+    (cl-stack-ssl:ssl-set-mode handle (logior cl-stack-ssl:+ssl-mode-enable-partial-write+
+                                              cl-stack-ssl:+ssl-mode-accept-moving-write-buffer+))
     (make-instance 'tls-stream :raw raw :ssl ssl-stream :handle handle)))
 
 (defun %tls-step (s fn buf start end)
-  "One SSL call FN (SSL_read or SSL_write) on BUF[START,END) under the lock.
-→ a positive count, 0 at a TLS end of file, :CLOSED, :WANT-READ or
-:WANT-WRITE. Other failures signal cl+ssl's condition."
+  "One SSL call FN (CL-STACK-SSL:SSL-READ or SSL-WRITE) on BUF[START,END) under
+the lock. → a positive count, 0 at a TLS end of file, :CLOSED, :WANT-READ or
+:WANT-WRITE. Other failures signal CL-STACK-SSL:SSL-IO-ERROR."
   (declare (type octets buf) (type fixnum start end))
   (bt2:with-lock-held ((slot-value s 'lock))
     (let ((handle (slot-value s 'handle)))
       (if (null handle)
           :closed
-          (let ((ret (cffi:with-pointer-to-vector-data (ptr buf)
-                       (funcall fn handle (cffi:inc-pointer ptr start) (- end start)))))
+          (let ((ret (funcall fn handle buf :start start :end end)))
             (if (plusp ret)
                 ret
-                (let ((err (cl+ssl::ssl-get-error handle ret)))
-                  (cond ((= err +ssl-error-want-read+) :want-read)
-                        ((= err +ssl-error-want-write+) :want-write)
-                        ((= err +ssl-error-zero-return+) 0)
-                        (t (cl+ssl::ssl-signal-error handle fn err ret))))))))))
+                (let ((err (cl-stack-ssl:ssl-get-error handle ret)))
+                  (cond ((= err cl-stack-ssl:+ssl-error-want-read+) :want-read)
+                        ((= err cl-stack-ssl:+ssl-error-want-write+) :want-write)
+                        ((= err cl-stack-ssl:+ssl-error-zero-return+) 0)
+                        (t (cl-stack-ssl:signal-ssl-io-error
+                            handle ret :code err
+                                       :operation (if (eq fn #'cl-stack-ssl:ssl-read)
+                                                      "SSL_read"
+                                                      "SSL_write")))))))))))
 
 (defun %tls-transfer (s fn buf start end class timeout)
   "Run FN until it moves at least one octet. Waits for the descriptor outside
@@ -133,7 +154,7 @@ for reads, once the raw stream is shut down or this one closed."
 (defun %tls-refill (s)
   "→ octets now buffered, 0 at end of file."
   (%tls-check-open s)
-  (let ((n (%tls-transfer s #'cl+ssl::ssl-read (slot-value s 'ibuf) 0 +tls-buffer-size+
+  (let ((n (%tls-transfer s #'cl-stack-ssl:ssl-read (slot-value s 'ibuf) 0 +tls-buffer-size+
                           'io-read-timeout
                           (deadline-stream-read-timeout (slot-value s 'raw)))))
     (setf (slot-value s 'ipos) 0
@@ -146,7 +167,7 @@ for reads, once the raw stream is shut down or this one closed."
       (declare (type fixnum start))
       (unwind-protect
            (loop while (< start opos)
-                 do (incf start (%tls-transfer s #'cl+ssl::ssl-write obuf start opos class
+                 do (incf start (%tls-transfer s #'cl-stack-ssl:ssl-write obuf start opos class
                                                (deadline-stream-write-timeout raw))))
         ;; keep what was not sent at the front of the buffer
         (when (plusp start)
@@ -186,7 +207,7 @@ for reads, once the raw stream is shut down or this one closed."
   (with-slots (ibuf ipos iend closed) s
     (cond ((< ipos iend) t)
           (closed nil)
-          (t (let ((r (%tls-step s #'cl+ssl::ssl-read ibuf 0 +tls-buffer-size+)))
+          (t (let ((r (%tls-step s #'cl-stack-ssl:ssl-read ibuf 0 +tls-buffer-size+)))
                (when (and (integerp r) (plusp r))
                  (setf ipos 0 iend r)
                  t))))))
@@ -252,10 +273,10 @@ ABORT (the flush would race that thread's writes)."
           (let ((handle (slot-value s 'handle)))
             (when handle
               (when flushed
-                (ignore-errors (cl+ssl::ssl-shutdown handle)))
+                (ignore-errors (cl-stack-ssl:ssl-shutdown handle)))
               (setf (slot-value s 'handle) nil
-                    (cl+ssl::ssl-stream-handle (slot-value s 'ssl)) nil)
-              (cl+ssl::ssl-free handle))))
+                    (cl-stack-ssl:ssl-stream-handle (slot-value s 'ssl)) nil)
+              (cl-stack-ssl:ssl-free handle))))
         ;; waiters wake, find no handle and stop
         (deadline-stream-shutdown raw)
         (close raw :abort (not flushed)))))
