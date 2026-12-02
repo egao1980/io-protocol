@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, same version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.2.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.2.1`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -74,7 +74,7 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
   (read-byte s))
 ```
 
-**TLS.** io-socket is not a TLS stream. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. On SBCL, cl+ssl's waits respect `sb-sys:with-deadline`, and an expired deadline arrives as an `io-timeout` with operation `:wait` and the `extend-deadline` restart:
+**TLS.** io-socket is not a TLS stream. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. On SBCL, cl+ssl's waits respect `sb-sys:with-deadline`, and an expired deadline arrives as an `io-timeout` with operation `:wait` and the `extend-deadline` restart, never as a bare `sb-sys:deadline-timeout` (an earlier `sb-sys:with-deadline` of your own still signals its `deadline-timeout`):
 
 ```lisp
 (stack-io-socket:with-io-deadline (10)

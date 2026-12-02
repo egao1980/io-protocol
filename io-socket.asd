@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.2.0"
+  :version "0.2.1"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
@@ -21,7 +21,8 @@
   :components ((:file "package")
                (:file "helpers")
                (:file "socket-test")
-               (:file "tls-test"))
+               (:file "tls-test")
+               (:file "deadline-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
