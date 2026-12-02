@@ -292,3 +292,59 @@ condition, seconds from STOP to READ's return), or (values :still-blocked nil)."
     (usocket:socket-close l)
     (let ((r (timed (socket-connect "127.0.0.1" port :connect-timeout 5))))
       (ok (typep r 'io-socket-error) (format nil "~a" r)))))
+
+;;; --- buffered and pending input counts --------------------------------------------
+
+(defun pending-reaches (s n &optional (limit 5))
+  "Poll DEADLINE-STREAM-PENDING-INPUT until it is N (loopback delivery is not
+instant) or LIMIT seconds pass. → the last count."
+  (loop with end = (+ (now) limit)
+        for pending = (deadline-stream-pending-input s)
+        until (or (= pending n) (> (now) end))
+        do (sleep 0.01)
+        finally (return pending)))
+
+(deftest buffered-and-pending-input-counts
+  (let ((more (list nil)))
+    (with-peer (port) (lambda (conn release)
+                        (let ((out (usocket:socket-stream conn)))
+                          (write-sequence (octets 20000 7) out)
+                          (force-output out)
+                          (loop until (or (car more) (car release)) do (sleep 0.01))
+                          (write-sequence (octets 1000 9) out)
+                          (force-output out)
+                          (hold release)))
+      (with-stream (s port :read-timeout 5)
+        (ok (= 0 (deadline-stream-buffered-input s)) "nothing buffered before a read")
+        (ok (= 20000 (pending-reaches s 20000)) "the kernel holds all 20000 octets")
+        (ok (= 0 (deadline-stream-buffered-input s)) "still nothing buffered")
+        ;; a read pulls what the kernel has into the buffer
+        (ok (= 7 (read-byte s)))
+        (let ((buffered (deadline-stream-buffered-input s)))
+          (ok (<= 1 buffered 19999) (format nil "~d octets buffered" buffered))
+          (multiple-value-bind (total kernel) (deadline-stream-pending-input s)
+            (ok (= 19999 total) (format nil "pending ~d" total))
+            #+sbcl (ok (= kernel (- 19999 buffered)) (format nil "kernel ~d" kernel))
+            #-sbcl (ok (null kernel))))
+        (let ((part (octets 4999)))
+          (read-sequence part s)
+          (ok (every (lambda (b) (= b 7)) part)))
+        (ok (= 15000 (deadline-stream-pending-input s)))
+        ;; LISTEN may move octets into the buffer; the total stays
+        (listen s)
+        (ok (= 15000 (deadline-stream-pending-input s)) "unchanged by LISTEN")
+        ;; the peer sends more while octets still wait
+        (setf (car more) t)
+        (ok (= 16000 (pending-reaches s 16000)) "grows as the peer sends")
+        (let ((rest (octets 16000)))
+          (ok (= 16000 (read-sequence rest s)))
+          (ok (= 9 (aref rest 15999))))
+        (ok (= 0 (deadline-stream-buffered-input s)))
+        (ok (= 0 (deadline-stream-pending-input s)) "all consumed")))))
+
+(deftest pending-input-on-a-closed-stream
+  (with-peer (port) #'silent-peer
+    (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5)))
+      (close s :abort t)
+      (ok (= 0 (deadline-stream-buffered-input s)))
+      (ok (typep (timed (deadline-stream-pending-input s)) 'io-socket-error)))))

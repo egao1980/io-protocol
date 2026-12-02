@@ -12,6 +12,8 @@
    #:deadline-stream-read-timeout
    #:deadline-stream-write-timeout
    #:wait-readable
+   #:deadline-stream-buffered-input
+   #:deadline-stream-pending-input
    ;; deadlines
    #:*io-deadline*
    #:with-io-deadline

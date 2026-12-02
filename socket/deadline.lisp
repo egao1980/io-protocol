@@ -119,5 +119,7 @@ extends an outer deadline: the earliest wins."
   "Run BODY with an absolute IO deadline SECONDS from now (see *IO-DEADLINE*).
 Deadline-stream waits past it signal IO-TIMEOUT subclasses; on SBCL other
 deadline-aware waits (cl+ssl over a raw descriptor) signal IO-TIMEOUT with
-operation :WAIT. Both offer the EXTEND-DEADLINE restart."
+operation :WAIT. Both offer the EXTEND-DEADLINE restart. The :WAIT timeout is
+signalled from a handler this macro binds, so only handlers bound outside it
+see that one."
   `(call-with-io-deadline ,seconds (lambda () ,@body)))

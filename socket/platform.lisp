@@ -8,6 +8,7 @@
 ;;;;   %SYS-SEND fd buf start end → count, NIL when it would block
 ;;;;   %SYS-WAIT fd direction seconds → T when usable, NIL after SECONDS
 ;;;;            (NIL seconds: no limit). DIRECTION :INPUT, :OUTPUT or :CONNECT.
+;;;;   %SYS-NREAD fd → octets the kernel holds unread on FD (FIONREAD)
 ;;;;
 ;;;; Unix: recv/send + SB-SYS:WAIT-UNTIL-FD-USABLE (poll). Windows: Winsock
 ;;;; recv/send/select, never usocket:wait-for-input (WSAEventSelect side
@@ -38,6 +39,14 @@
     (sb-alien:define-alien-routine ("setsockopt" %unix-setsockopt) sb-alien:int
       (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int)
       (value sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
+    #+darwin
+    (sb-alien:define-alien-routine ("getsockopt" %unix-getsockopt) sb-alien:int
+      (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int)
+      (value sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
+    #-darwin
+    (sb-alien:define-alien-routine ("ioctl" %unix-ioctl-ptr) sb-alien:int
+      (fd sb-alien:int) (request sb-alien:unsigned-long)
+      (arg sb-sys:system-area-pointer))
 
     ;; Linux MSG_NOSIGNAL: a send to a reset socket returns EPIPE instead of
     ;; raising SIGPIPE. macOS has no such flag: SO_NOSIGPIPE (%PREPARE-FD).
@@ -85,6 +94,27 @@
         (sb-sys:with-pinned-objects (v)
           (%unix-setsockopt fd level name (sb-sys:vector-sap v) (* 4 (length ints))))))
 
+    (defun %sys-nread (fd)
+      "Octets the kernel holds unread on socket FD. macOS: getsockopt SO_NREAD,
+since ioctl's variadic third argument goes on the stack on arm64, which a plain
+foreign call does not do. Elsewhere ioctl FIONREAD (Linux SIOCINQ #x541B, BSD
+#x4004667F), whose variadic argument is passed like any other there."
+      (let ((v (make-array 1 :element-type '(signed-byte 32) :initial-element 0)))
+        (sb-sys:with-pinned-objects (v)
+          (let ((rv #+darwin
+                    (let ((len (make-array 1 :element-type '(unsigned-byte 32)
+                                             :initial-element 4)))
+                      (sb-sys:with-pinned-objects (len)
+                        ;; SOL_SOCKET, SO_NREAD #x1020
+                        (%unix-getsockopt fd +sol-socket+ #x1020 (sb-sys:vector-sap v)
+                                          (sb-sys:vector-sap len))))
+                    #-darwin
+                    (%unix-ioctl-ptr fd #+linux #x541B #-linux #x4004667F
+                                     (sb-sys:vector-sap v))))
+            (if (minusp rv)
+                (%socket-error :fionread (sb-alien:get-errno))
+                (max 0 (aref v 0)))))))
+
     (defun %set-linger-zero (fd)
       ;; struct linger { int l_onoff; int l_linger; }
       (%setsockopt-ints fd +sol-socket+ +so-linger+ 1 0))
@@ -122,6 +152,9 @@
     (sb-alien:define-alien-routine ("setsockopt" %ws-setsockopt) sb-alien:int
       (s (sb-alien:unsigned 64)) (level sb-alien:int) (name sb-alien:int)
       (value sb-sys:system-area-pointer) (len sb-alien:int))
+    (sb-alien:define-alien-routine ("ioctlsocket" %ws-ioctlsocket) sb-alien:int
+      (s (sb-alien:unsigned 64)) (cmd (sb-alien:signed 32))
+      (argp sb-sys:system-area-pointer))
     (sb-alien:define-alien-routine ("WSAGetLastError" %wsa-last-error) sb-alien:int)
 
     (defconstant +wsaeintr+ 10004)
@@ -232,6 +265,17 @@ or NIL, is watched for reading as well: a datagram on it ends the wait
               (return t))
             (when (and end (<= left 1d0))
               (return nil))))))
+
+    (defun %sys-nread (fd)
+      "Octets the kernel holds unread on socket FD: ioctlsocket FIONREAD
+(#x4004667F, a u_long)."
+      (let ((v (make-array 1 :element-type '(unsigned-byte 32) :initial-element 0)))
+        (multiple-value-bind (rv code)
+            (sb-sys:with-pinned-objects (v)
+              (%ws-call (%ws-ioctlsocket fd #x4004667F (sb-sys:vector-sap v))))
+          (if (minusp rv)
+              (%socket-error :ioctlsocket code)
+              (aref v 0)))))
 
     (defun %set-linger-zero (fd)
       ;; struct linger { u_short l_onoff; u_short l_linger; }

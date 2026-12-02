@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.3.2"
+  :version "0.4.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
