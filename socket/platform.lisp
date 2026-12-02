@@ -69,9 +69,11 @@
               (if (%retry-errno-p errno) nil (%socket-error :send errno)))
             n)))
 
-    (defun %sys-wait (fd direction seconds)
+    (defun %sys-wait (fd direction seconds &optional wake)
       ;; Our own windows already include *IO-DEADLINE*; SBCL's deadline must
       ;; not fire inside this wait (it would surface as a :WAIT timeout).
+      ;; WAKE is for Windows: here shutdown(2) itself wakes poll().
+      (declare (ignore wake))
       (let ((sb-impl::*deadline* nil))
         (sb-sys:wait-until-fd-usable fd (if (eq direction :input) :input :output)
                                      (and seconds (max 0 seconds))
@@ -87,6 +89,11 @@
       ;; struct linger { int l_onoff; int l_linger; }
       (%setsockopt-ints fd +sol-socket+ +so-linger+ 1 0))
 
+    ;; shutdown(2) wakes poll() here: no wake socket.
+    (defun %make-wake () nil)
+    (defun %wake-fd (wake) (declare (ignore wake)) nil)
+    (defun %wake (wake) (declare (ignore wake)) nil)
+    (defun %close-wake (wake) (declare (ignore wake)) nil)
     (defun %prepare-fd (fd)
       #+darwin (%setsockopt-ints fd +sol-socket+ #x1022 1) ; SO_NOSIGPIPE
       #-darwin (declare (ignore fd))
@@ -154,35 +161,46 @@
               (if (%retry-wsa-p code) nil (%socket-error :send code)))
             n)))
 
-    (defun %ws-select-once (fd direction seconds)
+    (defun %ws-select-once (fd direction seconds &optional wake)
       "One select() of at most SECONDS. A failed non-blocking connect shows in
-exceptfds on Windows, not writefds, so :CONNECT watches both."
-      (sb-alien:with-alien ((set (sb-alien:struct %ws-fd-set))
+exceptfds on Windows, not writefds, so :CONNECT watches both. WAKE, a socket
+or NIL, is watched for reading as well: a datagram on it ends the wait
+(DEADLINE-STREAM-SHUTDOWN; a local shutdown() does not wake select())."
+      (sb-alien:with-alien ((rset (sb-alien:struct %ws-fd-set))
+                            (wset (sb-alien:struct %ws-fd-set))
                             (eset (sb-alien:struct %ws-fd-set))
                             (tv (sb-alien:struct %ws-timeval)))
-        (setf (sb-alien:slot set 'count) 1
-              (sb-alien:deref (sb-alien:slot set 'array) 0) fd
-              (sb-alien:slot eset 'count) 1
-              (sb-alien:deref (sb-alien:slot eset 'array) 0) fd)
-        (multiple-value-bind (sec frac) (floor (max 0 seconds))
-          (setf (sb-alien:slot tv 'sec) sec
-                (sb-alien:slot tv 'usec) (min 999999 (floor (* frac 1000000)))))
-        (let ((rv (%ws-select 0
-                              (if (eq direction :input) (sb-alien:addr set) nil)
-                              (if (eq direction :input) nil (sb-alien:addr set))
-                              (if (eq direction :connect) (sb-alien:addr eset) nil)
-                              (sb-alien:addr tv))))
-          (when (minusp rv)
-            (%socket-error :select (%wsa-last-error)))
-          (plusp rv))))
+        (let ((nr 0))
+          (flet ((add-read (s)
+                   (setf (sb-alien:deref (sb-alien:slot rset 'array) nr) s)
+                   (incf nr)))
+            (when (eq direction :input) (add-read fd))
+            (when wake (add-read wake)))
+          (setf (sb-alien:slot rset 'count) nr
+                (sb-alien:slot wset 'count) 1
+                (sb-alien:deref (sb-alien:slot wset 'array) 0) fd
+                (sb-alien:slot eset 'count) 1
+                (sb-alien:deref (sb-alien:slot eset 'array) 0) fd)
+          (multiple-value-bind (sec frac) (floor (max 0 seconds))
+            (setf (sb-alien:slot tv 'sec) sec
+                  (sb-alien:slot tv 'usec) (min 999999 (floor (* frac 1000000)))))
+          (let ((rv (%ws-select 0
+                                (if (plusp nr) (sb-alien:addr rset) nil)
+                                (if (eq direction :input) nil (sb-alien:addr wset))
+                                (if (eq direction :connect) (sb-alien:addr eset) nil)
+                                (sb-alien:addr tv))))
+            (when (minusp rv)
+              (%socket-error :select (%wsa-last-error)))
+            (plusp rv)))))
 
-    (defun %sys-wait (fd direction seconds)
+    (defun %sys-wait (fd direction seconds &optional wake)
       ;; Slices of at most one second: a thread blocked in select() is not
-      ;; interruptible (INTERRUPT-THREAD, TERMINATE-THREAD) on Windows.
+      ;; interruptible (INTERRUPT-THREAD, TERMINATE-THREAD) on Windows. WAKE:
+      ;; see %WS-SELECT-ONCE.
       (let ((end (and seconds (+ (%now) (%seconds->ticks seconds)))))
         (loop
           (let ((left (if end (%ticks->seconds (- end (%now))) 1d0)))
-            (when (%ws-select-once fd direction (min 1d0 (max 0d0 left)))
+            (when (%ws-select-once fd direction (min 1d0 (max 0d0 left)) wake)
               (return t))
             (when (and end (<= left 1d0))
               (return nil))))))
@@ -196,4 +214,30 @@ exceptfds on Windows, not writefds, so :CONNECT watches both."
 
     (defun %prepare-fd (fd)
       (declare (ignore fd))
-      nil)))
+      nil)
+    (defun %make-wake ()
+      "A loopback UDP socket (an SB-BSD-SOCKETS socket) that a wait watches next
+to the stream's descriptor, or NIL when none can be made (waits then use
+0.1 s slices)."
+      (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram
+                                                          :protocol :udp)))
+        (handler-case (progn (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0) s)
+          (error ()
+            (ignore-errors (sb-bsd-sockets:socket-close s))
+            nil))))
+
+    (defun %wake-fd (wake)
+      (and wake (sb-bsd-sockets:socket-file-descriptor wake)))
+
+    (defun %wake (wake)
+      "Make WAKE readable for good: one datagram to itself, never read."
+      (when wake
+        (ignore-errors
+          (multiple-value-bind (address port) (sb-bsd-sockets:socket-name wake)
+            (sb-bsd-sockets:socket-send wake (make-array 1 :element-type '(unsigned-byte 8)
+                                                           :initial-element 0)
+                                        1 :address (list address port))))))
+
+    (defun %close-wake (wake)
+      (when wake
+        (ignore-errors (sb-bsd-sockets:socket-close wake))))))

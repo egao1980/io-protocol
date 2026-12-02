@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.2.1"
+  :version "0.3.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
@@ -14,14 +14,21 @@
                (:file "connect"))
   :in-order-to ((test-op (test-op "io-socket/tests"))))
 
+(defsystem "io-socket/tls"
+  :description "TLS-STREAM: cl+ssl over a deadline-stream, shared by a reader and a writer thread (SBCL)"
+  :depends-on ("io-socket" "cl-stack-ssl" "cffi" "bordeaux-threads")
+  :pathname "socket"
+  :components ((:file "tls")))
+
 (defsystem "io-socket/tests"
-  :depends-on ("io-socket" "rove" "bordeaux-threads" "cl-stack-ssl")
+  :depends-on ("io-socket" "io-socket/tls" "rove" "bordeaux-threads" "cl-stack-ssl")
   :pathname "tests/socket"
   :serial t
   :components ((:file "package")
                (:file "helpers")
                (:file "socket-test")
                (:file "tls-test")
+               (:file "tls-stress-test")
                (:file "deadline-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)

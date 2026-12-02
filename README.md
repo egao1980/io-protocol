@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.2.1`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.3.0`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -56,7 +56,8 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 | `deadline-stream-read-timeout` / `-write-timeout` | `setf`-able idle windows. |
 | `read-byte`, `read-sequence`, `write-byte`, `write-sequence`, `listen`, `finish-output`, `force-output`, `clear-output` | Gray methods. Large `read-sequence`/`write-sequence` on an octet vector go straight to the socket. |
 | `wait-readable stream &key timeout` | T once an octet (or EOF) can be read, NIL when TIMEOUT or `*io-deadline*` passes. Never signals. |
-| `close stream &key abort` | Flushes within the write timeout (else `io-close-timeout`; the socket is closed anyway). `:abort t`, or a failed flush, resets the connection (SO_LINGER 0) so close never waits. |
+| `close stream &key abort` | Flushes within the write timeout (else `io-close-timeout`; the socket is closed anyway). `:abort t`, or a failed flush, resets the connection (SO_LINGER 0) so close never waits. A thread waiting on the stream is woken first (see `deadline-stream-shutdown`). |
+| `deadline-stream-shutdown stream` | From any thread: `shutdown(2)` both ways and wake every waiter. A read in progress or later returns end of file once buffered octets are used up, `wait-readable` returns T, a write signals `io-socket-error`. The owner still calls `close`. Idempotent. |
 | `*io-deadline*`, `with-io-deadline (seconds)`, `call-with-io-deadline`, `io-deadline-remaining` | Absolute deadline (internal real time). Nested deadlines keep the earliest. On SBCL it also binds `sb-sys:with-deadline`. |
 
 **Idle windows.** `read-timeout` and `write-timeout` measure time *without progress*: every octet received or sent restarts the window. A peer that drips one byte per 100 ms never trips a 0.5 s read timeout; `with-io-deadline` bounds the total.
@@ -74,7 +75,9 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
   (read-byte s))
 ```
 
-**TLS.** io-socket is not a TLS stream. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. On SBCL, cl+ssl's waits respect `sb-sys:with-deadline`, and an expired deadline arrives as an `io-timeout` with operation `:wait` and the `extend-deadline` restart, never as a bare `sb-sys:deadline-timeout` (an earlier `sb-sys:with-deadline` of your own still signals its `deadline-timeout`):
+**Stopping a waiting thread.** A reader blocked with no timeout (for example a read loop in its own thread) is released by `deadline-stream-shutdown`, or by `close` (prefer `:abort t` from a thread that is not the writer), called from another thread: it returns end of file within milliseconds on every OS. On Unix `shutdown(2)` wakes `poll()`; on Windows, where a local `shutdown()` does not wake `select()`, every wait also watches a per-stream loopback UDP socket that the shutdown sends one datagram to. No polling slices are needed in the caller.
+
+**TLS.** A `deadline-stream` is not itself a TLS stream. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. Give cl+ssl (`cl-stack-ssl`) the raw descriptor, which is already non-blocking, and bound the handshake and later I/O with `with-io-deadline`. On SBCL, cl+ssl's waits respect `sb-sys:with-deadline`, and an expired deadline arrives as an `io-timeout` with operation `:wait` and the `extend-deadline` restart, never as a bare `sb-sys:deadline-timeout` (an earlier `sb-sys:with-deadline` of your own still signals its `deadline-timeout`):
 
 ```lisp
 (stack-io-socket:with-io-deadline (10)
@@ -84,12 +87,38 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 
 Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descriptor it did not open).
 
+**One TLS connection, two threads: `io-socket/tls`.** OpenSSL does not let two threads use one `SSL*` at once, and cl+ssl's stream has no lock: a reader thread and a writer thread sharing it over the non-blocking descriptor corrupt the connection (internal errors, bad record MACs, memory faults; io-protocol#12). A lock around cl+ssl's calls does not help either, since cl+ssl waits for the socket inside the call and a reader waiting for the peer would block every write. System **`io-socket/tls`** (SBCL) adds `wrap-tls`: every `SSL_read` / `SSL_write` runs under one lock, and the socket waits run outside it through io-socket, so the stream's read / write timeouts and `*io-deadline*` bound them (`io-read-timeout` / `io-write-timeout`, `extend-deadline`), and `deadline-stream-shutdown` of the raw stream wakes them.
+
+```lisp
+(asdf:load-system "io-socket/tls")
+
+(let* ((raw (stack-io-socket:socket-connect host 443 :connect-timeout 5
+                                                     :read-timeout 30 :write-timeout 10))
+       (tls (stack-io-socket:wrap-tls
+             (stack-io-socket:with-io-deadline (10)
+               (cl+ssl:make-ssl-client-stream (stack-io-socket:deadline-stream-fd raw)
+                                              :hostname host))
+             raw)))
+  ;; one reader thread and one writer thread may now use TLS concurrently;
+  ;; (stack-io-socket:deadline-stream-shutdown raw) from any thread makes the
+  ;; reader see end of file; (close tls) frees the SSL object and closes RAW.
+  ...)
+```
+
+| API (`io-socket/tls`) | |
+|-----|--|
+| `wrap-tls ssl-stream raw` | → `tls-stream`, a binary Gray stream. SSL-STREAM is a cl+ssl client or server stream just made over `(deadline-stream-fd raw)`; use only the `tls-stream` afterwards. |
+| `tls-stream-raw` / `tls-stream-ssl-stream` | The `deadline-stream` and the wrapped cl+ssl stream. |
+| `close tls &key abort` | Flush (unless ABORT), one `close_notify` without waiting for the peer's, free the `SSL*`, close RAW. A waiting reader reads end of file. |
+
+At most one reader thread and one writer thread at a time. The handshake itself is cl+ssl's (single thread, bounded by `with-io-deadline` on Unix).
+
 ### Mechanism per platform
 
 | Platform | Reads / writes | Waits |
 |----------|----------------|-------|
 | SBCL, Linux / macOS | non-blocking `recv` / `send` (sb-alien; `MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on macOS) | `sb-sys:wait-until-fd-usable` with the remaining time |
-| SBCL, Windows | Winsock `recv` / `send` with an `int` result and `WSAGetLastError` | Winsock `select()` for readable, writable (connect: writable or failed), in slices of at most 1 s so the thread stays interruptible. `usocket:wait-for-input` is never used. |
+| SBCL, Windows | Winsock `recv` / `send` with an `int` result and `WSAGetLastError` | Winsock `select()` for readable, writable (connect: writable or failed) plus the stream's loopback wake socket, in slices of at most 1 s so the thread stays interruptible. `usocket:wait-for-input` is never used. |
 | CCL | the usocket stream | `ccl:stream-input-timeout` / `stream-output-timeout` set to the remaining time per call |
 | ECL, others | the usocket stream | reads: `usocket:wait-for-input`; **writes are unbounded** |
 
@@ -99,6 +128,9 @@ Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descri
 - On CCL a write that times out may have sent part of the data; the count is unknown.
 - `with-io-deadline` bounds foreign waits (cl+ssl, mutexes) on SBCL only. Inside a deadline-stream wait an outer `sb-sys:with-deadline` set by someone else is not consulted; only the stream's windows and `*io-deadline*` are.
 - `wrap-socket` does not see octets already buffered in the usocket's own stream.
+- After `close` from another thread the descriptor is freed; a waiter woken by it returns end of file even if its next system call fails on the closed descriptor. Prefer `deadline-stream-shutdown` from the other thread and `close` from the owner.
+- Windows: if the per-stream wake socket cannot be created, a shutdown wakes a waiter at the next 1 s `select()` slice.
+- `io-socket/tls` is SBCL only, and not tested on Windows (cl+ssl's own handshake waits use `wait-until-fd-usable`).
 - Per-call overhead: a byte-at-a-time `read-byte` goes through Gray-stream dispatch (about 3.5× usocket's fd-stream per call on SBCL), which disappears behind syscalls in request/response traffic (1.08×) and is absent from `read-sequence` (bulk ≤ 1×). Run `cl-repo test --system io-socket/bench` for numbers.
 
 ## License

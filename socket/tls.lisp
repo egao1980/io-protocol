@@ -1,0 +1,262 @@
+(in-package #:io-socket)
+
+;;;; TLS-STREAM (system io-socket/tls, SBCL): a cl+ssl connection over a
+;;;; DEADLINE-STREAM's descriptor that a reader thread and a writer thread may
+;;;; share (io-protocol#12).
+;;;;
+;;;; OpenSSL does not allow two threads in one SSL object at once. cl+ssl's own
+;;;; stream calls SSL_read / SSL_write without a lock and, on a non-blocking
+;;;; descriptor, waits inside its call loop; a reader and a writer sharing it
+;;;; corrupt the SSL state (internal errors, bad record MACs, memory faults).
+;;;; A lock around cl+ssl's calls is not enough either: a thread would hold it
+;;;; while it waits, and a reader waiting for the peer would block every write.
+;;;;
+;;;; Here every SSL_read / SSL_write / SSL_get_error runs under one lock, and
+;;;; the waits for the descriptor run outside it, through io-socket: the
+;;;; stream's idle windows and *IO-DEADLINE* bound them (IO-READ-TIMEOUT /
+;;;; IO-WRITE-TIMEOUT with the EXTEND-DEADLINE restart), and
+;;;; DEADLINE-STREAM-SHUTDOWN of the raw stream (or CLOSE of this one) from
+;;;; another thread wakes them on every OS.
+
+(defconstant +tls-buffer-size+ 16384
+  "One TLS record of plaintext.")
+
+(defconstant +ssl-error-ssl+ 1)
+(defconstant +ssl-error-want-read+ 2)
+(defconstant +ssl-error-want-write+ 3)
+(defconstant +ssl-error-zero-return+ 6)
+
+(defclass tls-stream (trivial-gray-streams:fundamental-binary-input-stream
+                      trivial-gray-streams:fundamental-binary-output-stream)
+  ((raw :initarg :raw :reader tls-stream-raw
+        :documentation "The DEADLINE-STREAM under the TLS connection.")
+   (ssl :initarg :ssl :reader tls-stream-ssl-stream
+        :documentation "The cl+ssl stream that made the handshake. Do not use it
+directly once wrapped.")
+   (handle :initarg :handle
+           :documentation "The SSL* while open; NIL once closed. Only read or
+changed under LOCK.")
+   (lock :initform (bt2:make-lock :name "io-socket tls"))
+   (ibuf :initform (make-array +tls-buffer-size+ :element-type '(unsigned-byte 8))
+         :type octets)
+   (ipos :initform 0 :type fixnum)
+   (iend :initform 0 :type fixnum)
+   (obuf :initform (make-array +tls-buffer-size+ :element-type '(unsigned-byte 8))
+         :type octets)
+   (opos :initform 0 :type fixnum)
+   (closed :initform nil))
+  (:documentation "A binary TLS stream over a DEADLINE-STREAM that one reader
+thread and one writer thread may use at the same time. Made by WRAP-TLS."))
+
+(defmethod print-object ((s tls-stream) out)
+  (print-unreadable-object (s out :type t :identity t)
+    (format out "~:[open~;closed~] over ~a" (slot-value s 'closed)
+            (slot-value s 'raw))))
+
+(defmethod stream-element-type ((s tls-stream))
+  '(unsigned-byte 8))
+
+(defun wrap-tls (ssl-stream raw)
+  "Wrap SSL-STREAM, a cl+ssl stream just made over (DEADLINE-STREAM-FD RAW)
+with CL+SSL:MAKE-SSL-CLIENT-STREAM or MAKE-SSL-SERVER-STREAM (bound the
+handshake with WITH-IO-DEADLINE), in a TLS-STREAM. From then on use only the
+TLS-STREAM: it owns SSL-STREAM and RAW, and CLOSE closes both. RAW's read and
+write timeouts and *IO-DEADLINE* bound its waits."
+  (check-type raw deadline-stream)
+  (let ((handle (cl+ssl::ssl-stream-handle ssl-stream)))
+    (unless handle
+      (error 'io-socket-error :stream raw :message "the TLS stream is closed"))
+    ;; SSL_set_mode(PARTIAL_WRITE | ACCEPT_MOVING_WRITE_BUFFER): a write
+    ;; retried after WANT_WRITE may come from a re-pinned buffer.
+    (cl+ssl::ssl-ctrl handle 33 #|SSL_CTRL_MODE|# 3 (cffi:null-pointer))
+    (make-instance 'tls-stream :raw raw :ssl ssl-stream :handle handle)))
+
+(defun %tls-step (s fn buf start end)
+  "One SSL call FN (SSL_read or SSL_write) on BUF[START,END) under the lock.
+→ a positive count, 0 at a TLS end of file, :CLOSED, :WANT-READ or
+:WANT-WRITE. Other failures signal cl+ssl's condition."
+  (declare (type octets buf) (type fixnum start end))
+  (bt2:with-lock-held ((slot-value s 'lock))
+    (let ((handle (slot-value s 'handle)))
+      (if (null handle)
+          :closed
+          (let ((ret (cffi:with-pointer-to-vector-data (ptr buf)
+                       (funcall fn handle (cffi:inc-pointer ptr start) (- end start)))))
+            (if (plusp ret)
+                ret
+                (let ((err (cl+ssl::ssl-get-error handle ret)))
+                  (cond ((= err +ssl-error-want-read+) :want-read)
+                        ((= err +ssl-error-want-write+) :want-write)
+                        ((= err +ssl-error-zero-return+) 0)
+                        (t (cl+ssl::ssl-signal-error handle fn err ret))))))))))
+
+(defun %tls-transfer (s fn buf start end class timeout)
+  "Run FN until it moves at least one octet. Waits for the descriptor outside
+the lock, bounded by TIMEOUT (an idle window) and *IO-DEADLINE*; past them
+CLASS is signalled with EXTEND-DEADLINE. → the count; 0 at end of file and,
+for reads, once the raw stream is shut down or this one closed."
+  (declare (type octets buf) (type fixnum start end))
+  (let* ((raw (slot-value s 'raw))
+         (fd (deadline-stream-fd raw))
+         (wake (%wake-fd (slot-value raw 'wake)))
+         (reading (eq class 'io-read-timeout))
+         (idle-end (%idle-end timeout)))
+    (flet ((stopped ()
+             (if reading
+                 (return-from %tls-transfer 0)
+                 (error 'io-socket-error :stream s :message
+                        (if (slot-value s 'closed)
+                            "TLS stream is closed"
+                            "stream is shut down")))))
+      (handler-bind ((error (lambda (e)
+                              (declare (ignore e))
+                              ;; a failure caused by our own shutdown
+                              (when (and reading (slot-value raw 'shut))
+                                (return-from %tls-transfer 0)))))
+        (loop
+          (when (slot-value raw 'shut) (stopped))
+          (let ((r (%tls-step s fn buf start end)))
+            (case r
+              (:closed (stopped))
+              ((:want-read :want-write)
+               (let* ((deadline (%earliest idle-end *io-deadline*))
+                      (left (and deadline (%ticks->seconds (- deadline (%now))))))
+                 (if (and left (<= left 0))
+                     (setf idle-end (%timed-out s class timeout idle-end))
+                     (%counting-wait (raw) (%sys-wait fd (if (eq r :want-read) :input :output) left wake)))))
+              (t (return r)))))))))
+
+(defun %tls-check-open (s)
+  (when (slot-value s 'closed)
+    (error 'io-socket-error :stream s :message "TLS stream is closed")))
+
+(defun %tls-refill (s)
+  "→ octets now buffered, 0 at end of file."
+  (%tls-check-open s)
+  (let ((n (%tls-transfer s #'cl+ssl::ssl-read (slot-value s 'ibuf) 0 +tls-buffer-size+
+                          'io-read-timeout
+                          (deadline-stream-read-timeout (slot-value s 'raw)))))
+    (setf (slot-value s 'ipos) 0
+          (slot-value s 'iend) n)
+    n))
+
+(defun %tls-flush (s &optional (class 'io-write-timeout))
+  (with-slots (obuf opos raw) s
+    (let ((start 0))
+      (declare (type fixnum start))
+      (unwind-protect
+           (loop while (< start opos)
+                 do (incf start (%tls-transfer s #'cl+ssl::ssl-write obuf start opos class
+                                               (deadline-stream-write-timeout raw))))
+        ;; keep what was not sent at the front of the buffer
+        (when (plusp start)
+          (replace obuf obuf :start2 start :end2 opos)
+          (decf opos start)))))
+  nil)
+
+(defmethod trivial-gray-streams:stream-read-byte ((s tls-stream))
+  (with-slots (ibuf ipos iend) s
+    (declare (type octets ibuf) (type fixnum ipos iend))
+    (when (>= ipos iend)
+      (when (zerop (the fixnum (%tls-refill s)))
+        (return-from trivial-gray-streams:stream-read-byte :eof)))
+    (prog1 (aref ibuf ipos)
+      (setf ipos (1+ ipos)))))
+
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s tls-stream) seq start end &key)
+  (let ((end (or end (length seq)))
+        (i start))
+    (declare (type fixnum end i))
+    (with-slots (ibuf ipos iend) s
+      (declare (type octets ibuf) (type fixnum ipos iend))
+      (loop while (< i end)
+            do (if (< ipos iend)
+                   (let ((n (min (- end i) (- iend ipos))))
+                     (declare (type fixnum n))
+                     (replace seq ibuf :start1 i :end1 (+ i n) :start2 ipos)
+                     (incf i n)
+                     (incf ipos n))
+                   (when (zerop (the fixnum (%tls-refill s)))
+                     (return)))))
+    i))
+
+(defmethod trivial-gray-streams:stream-listen ((s tls-stream))
+  "True when an octet can be read without waiting. Never blocks."
+  (with-slots (ibuf ipos iend closed) s
+    (cond ((< ipos iend) t)
+          (closed nil)
+          (t (let ((r (%tls-step s #'cl+ssl::ssl-read ibuf 0 +tls-buffer-size+)))
+               (when (and (integerp r) (plusp r))
+                 (setf ipos 0 iend r)
+                 t))))))
+
+(defmethod trivial-gray-streams:stream-write-byte ((s tls-stream) byte)
+  (with-slots (obuf opos) s
+    (declare (type octets obuf) (type fixnum opos))
+    (when (>= opos +tls-buffer-size+)
+      (%tls-check-open s)
+      (%tls-flush s))
+    (setf (aref obuf opos) byte
+          opos (1+ opos))
+    byte))
+
+(defmethod trivial-gray-streams:stream-write-sequence
+    ((s tls-stream) seq start end &key)
+  (let ((end (or end (length seq)))
+        (start start))
+    (declare (type fixnum start end))
+    (with-slots (obuf opos) s
+      (declare (type octets obuf) (type fixnum opos))
+      (loop while (< start end)
+            do (when (>= opos +tls-buffer-size+)
+                 (%tls-check-open s)
+                 (%tls-flush s))
+               (let ((n (min (- end start) (- +tls-buffer-size+ opos))))
+                 (declare (type fixnum n))
+                 (replace obuf seq :start1 opos :start2 start :end2 (+ start n))
+                 (incf opos n)
+                 (incf start n)))))
+  seq)
+
+(defmethod trivial-gray-streams:stream-finish-output ((s tls-stream))
+  (when (plusp (slot-value s 'opos))
+    (%tls-check-open s)
+    (%tls-flush s)))
+
+(defmethod trivial-gray-streams:stream-force-output ((s tls-stream))
+  (trivial-gray-streams:stream-finish-output s))
+
+(defmethod trivial-gray-streams:stream-clear-output ((s tls-stream))
+  (setf (slot-value s 'opos) 0)
+  nil)
+
+(defmethod open-stream-p ((s tls-stream))
+  (not (slot-value s 'closed)))
+
+(defmethod close ((s tls-stream) &key abort)
+  "Flush within the write timeout and *IO-DEADLINE* (unless ABORT), send
+close_notify once without waiting for the peer's, free the SSL object and close
+the raw stream (reset unless the flush finished). Safe while another thread
+waits in a read: it is woken and reads end of file. From another thread, pass
+ABORT (the flush would race that thread's writes)."
+  (unless (slot-value s 'closed)
+    (let ((raw (slot-value s 'raw))
+          (flushed nil))
+      (unwind-protect
+           (unless (or abort (slot-value raw 'shut))
+             (%tls-flush s 'io-close-timeout)
+             (setf flushed t))
+        (setf (slot-value s 'closed) t)
+        (bt2:with-lock-held ((slot-value s 'lock))
+          (let ((handle (slot-value s 'handle)))
+            (when handle
+              (when flushed
+                (ignore-errors (cl+ssl::ssl-shutdown handle)))
+              (setf (slot-value s 'handle) nil
+                    (cl+ssl::ssl-stream-handle (slot-value s 'ssl)) nil)
+              (cl+ssl::ssl-free handle))))
+        ;; waiters wake, find no handle and stop
+        (deadline-stream-shutdown raw)
+        (close raw :abort (not flushed)))))
+  t)
