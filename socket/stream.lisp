@@ -27,11 +27,21 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
    ;; unsent output is obuf[ostart, opos)
    (ostart :initform 0 :type fixnum)
    (opos :initform 0 :type fixnum)
+   ;; set by DEADLINE-STREAM-SHUTDOWN (and CLOSE), from any thread
+   (shut :initform nil)
+   ;; Windows: a loopback UDP socket every wait also watches (%MAKE-WAKE)
+   (wake :initarg :wake :initform nil)
+   ;; (count): threads now inside a wait on FD; CLOSE lets them leave before
+   ;; it frees the descriptor
+   (waiters :initform (list 0))
    (closed :initform nil)))
 
 (defmethod print-object ((s deadline-stream) out)
   (print-unreadable-object (s out :type t :identity t)
-    (format out "~:[open~;closed~]~@[ fd ~a~]" (slot-value s 'closed)
+    (format out "~a~@[ fd ~a~]"
+            (cond ((slot-value s 'closed) "closed")
+                  ((slot-value s 'shut) "shut down")
+                  (t "open"))
             (slot-value s 'fd))))
 
 (defmethod stream-element-type ((s deadline-stream))
@@ -69,21 +79,55 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
 ;;; --- one non-blocking step, bounded by an absolute END ------------------------
 ;;; → a count (0 at EOF for reads), or :TIMEOUT once END has passed.
 
+(defmacro %counting-wait ((stream) &body body)
+  "Run BODY, a wait on STREAM's descriptor, counted in its WAITERS."
+  (let ((cell (gensym "CELL")))
+    `(let ((,cell (slot-value ,stream 'waiters)))
+       #+sbcl (sb-ext:atomic-incf (car ,cell))
+       #-sbcl (incf (car ,cell))
+       (unwind-protect (progn ,@body)
+         #+sbcl (sb-ext:atomic-decf (car ,cell))
+         #-sbcl (decf (car ,cell))))))
+
+(defun %await-waiters (s seconds)
+  "After DEADLINE-STREAM-SHUTDOWN: give threads still inside a wait on S's
+descriptor up to SECONDS to leave it, so CLOSE never frees a descriptor that a
+poll() or select() still watches (Linux: a close() does not wake poll(); SBCL
+re-polls a descriptor that reports only POLLNVAL; a reused number would be
+watched instead)."
+  (let ((cell (slot-value s 'waiters))
+        (end (+ (%now) (%seconds->ticks seconds))))
+    (loop while (and (plusp (car cell)) (< (%now) end))
+          do (sleep 0.001))))
+
 (defun %read-some (s buf start end deadline)
+  "→ a count, 0 at EOF (and once the stream is shut down), or :TIMEOUT."
   (declare (type octets buf) (type fixnum start end))
   #+sbcl
-  (let ((fd (slot-value s 'fd)))
-    (loop
-      (let ((n (%sys-recv fd buf start end)))
-        (when n (return n)))
-      (let ((left (and deadline (%ticks->seconds (- deadline (%now))))))
-        (when (and left (<= left 0))
-          (return :timeout))
-        (%sys-wait fd :input left))))
+  (let ((fd (slot-value s 'fd))
+        (wake (%wake-fd (slot-value s 'wake))))
+    ;; A shutdown from another thread may close the descriptor under us: the
+    ;; failing call then means end of file, not an error.
+    (handler-bind ((io-socket-error
+                     (lambda (e)
+                       (declare (ignore e))
+                       (when (slot-value s 'shut)
+                         (return-from %read-some 0)))))
+      (loop
+        (when (slot-value s 'shut)
+          (return 0))
+        (let ((n (%sys-recv fd buf start end)))
+          (when n (return n)))
+        (let ((left (and deadline (%ticks->seconds (- deadline (%now))))))
+          (when (and left (<= left 0))
+            (return :timeout))
+          (%counting-wait (s) (%sys-wait fd :input left wake))))))
   #-sbcl
   (let* ((sock (deadline-stream-socket s))
          (us (usocket:socket-stream sock))
          (left (and deadline (%ticks->seconds (- deadline (%now))))))
+    (when (slot-value s 'shut)
+      (return-from %read-some 0))
     (when (and left (<= left 0))
       (return-from %read-some :timeout))
     #+ccl
@@ -106,19 +150,28 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
                            (incf i)))
                 (- i start))))
       #+ccl
-      (ccl::input-timeout () :timeout))))
+      (ccl::input-timeout () :timeout)
+      (error (e)
+        (if (slot-value s 'shut) 0 (error e))))))
+
+(defun %check-not-shut (s)
+  (when (slot-value s 'shut)
+    (error 'io-socket-error :stream s :message "stream is shut down")))
 
 (defun %write-some (s buf start end deadline)
   (declare (type octets buf) (type fixnum start end))
+  (%check-not-shut s)
   #+sbcl
-  (let ((fd (slot-value s 'fd)))
+  (let ((fd (slot-value s 'fd))
+        (wake (%wake-fd (slot-value s 'wake))))
     (loop
       (let ((n (%sys-send fd buf start end)))
         (when (and n (plusp n)) (return n)))
       (let ((left (and deadline (%ticks->seconds (- deadline (%now))))))
         (when (and left (<= left 0))
           (return :timeout))
-        (%sys-wait fd :output left))))
+        (%counting-wait (s) (%sys-wait fd :output left wake))
+        (%check-not-shut s))))
   #-sbcl
   (let ((us (usocket:socket-stream (deadline-stream-socket s)))
         (left (and deadline (%ticks->seconds (- deadline (%now))))))
@@ -129,8 +182,8 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
     ;; Elsewhere a write is not bounded (README, Limits).
     (handler-case
         (progn (write-sequence buf us :start start :end end)
-               (force-output us)
-               (- end start))
+          (force-output us)
+          (- end start))
       #+ccl
       (ccl::output-timeout () :timeout))))
 
@@ -265,9 +318,9 @@ Each send restarts the write timeout's idle window."
 
 (defmethod trivial-gray-streams:stream-listen ((s deadline-stream))
   "True when an octet can be read without waiting. Never blocks."
-  (with-slots (ibuf ipos iend closed) s
+  (with-slots (ibuf ipos iend closed shut) s
     (cond ((< ipos iend) t)
-          (closed nil)
+          ((or closed shut) nil)
           (t
            #+sbcl
            (let ((n (%sys-recv (slot-value s 'fd) ibuf 0 +buffer-size+)))
@@ -280,43 +333,77 @@ Each send restarts the write timeout's idle window."
 (defun wait-readable (stream &key timeout)
   "Wait until STREAM has an octet (or EOF) to read, at most TIMEOUT seconds and
 never past *IO-DEADLINE*. → T when readable, NIL when the time ran out. Never
-signals a timeout."
+signals a timeout. A DEADLINE-STREAM-SHUTDOWN or CLOSE from another thread ends
+the wait at once with T (the next read sees end of file)."
   (check-type stream deadline-stream)
-  (with-slots (ipos iend fd) stream
+  (with-slots (ipos iend fd wake shut) stream
     (or (< ipos iend)
+        shut
         (let* ((end (%earliest (%idle-end timeout) *io-deadline*))
                (left (and end (max 0d0 (%ticks->seconds (- end (%now)))))))
           (%check-open stream)
-          #+sbcl
-          (and (%sys-wait fd :input left) t)
-          #+ccl
-          (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
-            (or (listen us)
-                (and (ccl::process-input-wait (ccl::stream-device us :input)
-                                              (and left (round (* 1000 left))))
-                     t)))
-          #-(or sbcl ccl)
-          (and (usocket:wait-for-input (deadline-stream-socket stream)
-                                       :timeout left :ready-only t)
-               t)))))
+          (or (handler-case
+                  (progn
+                    #+sbcl
+                    (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
+                    #+ccl
+                    (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
+                      (or (listen us)
+                          (and (ccl::process-input-wait (ccl::stream-device us :input)
+                                                        (and left (round (* 1000 left))))
+                               t)))
+                    #-(or sbcl ccl)
+                    (and (usocket:wait-for-input (deadline-stream-socket stream)
+                                                 :timeout left :ready-only t)
+                         t))
+                (error (e)
+                  (if shut t (error e))))
+              shut)))))
+
+(defun deadline-stream-shutdown (stream)
+  "End STREAM's traffic from any thread, without freeing its descriptor:
+shutdown(2) both ways, and wake every thread waiting on STREAM. A read in
+progress or started later returns end of file (READ-BYTE's EOF value,
+READ-SEQUENCE's short count) once the buffered octets are consumed;
+WAIT-READABLE returns T; a write signals IO-SOCKET-ERROR. The thread that owns
+the stream still calls CLOSE. Idempotent. → NIL.
+
+On Unix shutdown(2) itself wakes poll(); on Windows, where it does not wake
+select(), every wait also watches a per-stream loopback UDP socket that gets a
+datagram here."
+  (check-type stream deadline-stream)
+  (unless (slot-value stream 'shut)
+    (setf (slot-value stream 'shut) t)
+    (ignore-errors (usocket:socket-shutdown (deadline-stream-socket stream) :io))
+    #+sbcl
+    (%wake (slot-value stream 'wake)))
+  nil)
 
 (defmethod close ((s deadline-stream) &key abort)
   "Flush buffered output within the write timeout and *IO-DEADLINE* (unless
-ABORT), then close the socket. A flush that runs out of time signals
-IO-CLOSE-TIMEOUT; the socket is closed regardless. ABORT, or a flush that did
-not finish, resets the connection (SO_LINGER 0) so the close never waits."
+ABORT or the stream is shut down), then close the socket. A flush that runs out
+of time signals IO-CLOSE-TIMEOUT; the socket is closed regardless. ABORT, or a
+flush that did not finish, resets the connection (SO_LINGER 0) so the close
+never waits. A thread waiting on S is woken first, as by
+DEADLINE-STREAM-SHUTDOWN, and given up to a second to leave its wait before the
+descriptor is freed. From another thread, prefer ABORT (the flush would race
+that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
   (unless (slot-value s 'closed)
-    (let ((flushed nil))
+    (let ((flushed (and (not abort) (slot-value s 'shut))))
       (declare (ignorable flushed))
       (unwind-protect
-           (unless abort
+           (unless (or abort flushed)
              (%flush s 'io-close-timeout)
              (setf flushed t))
         (setf (slot-value s 'closed) t)
+        (deadline-stream-shutdown s)
+        (%await-waiters s 1)
         #+sbcl
         (unless flushed
           (%set-linger-zero (slot-value s 'fd)))
         (usocket:socket-close (deadline-stream-socket s))
+        #+sbcl
+        (%close-wake (slot-value s 'wake))
         (call-next-method))))
   t)
 
@@ -333,6 +420,7 @@ buffered there are not seen)."
     (setf (sb-bsd-sockets:non-blocking-mode impl) t)
     (%prepare-fd fd)
     (make-instance 'deadline-stream :socket socket :fd fd
+                                    :wake (%make-wake)
                                     :read-timeout read-timeout
                                     :write-timeout write-timeout))
   #-sbcl

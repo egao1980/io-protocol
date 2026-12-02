@@ -214,6 +214,78 @@ last result."
           (ok (<= 0.45 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs)))
         (skip (format nil "no connect hangs here (full backlog, blackhole): ~a" secs)))))
 
+;;; --- waking a waiting reader from another thread (io-protocol#12) ------------
+
+(defparameter *wake-limit* 0.2
+  "Seconds within which a close or shutdown from another thread must end a
+reader's wait (plus *WAKE-SLACK* on a loaded runner).")
+
+(defparameter *wake-slack* 0.3)
+
+(defun woken-by (stop read)
+  "Call READ on a stream to a silent peer, with no timeout, in a new thread;
+after 0.3 s call STOP on the stream from this one. → (values READ's result or
+condition, seconds from STOP to READ's return), or (values :still-blocked nil)."
+  (with-peer (port) #'silent-peer
+    (let* ((s (socket-connect "127.0.0.1" port :connect-timeout 5))
+           (done (bt2:make-semaphore))
+           (result :still-blocked)
+           (returned nil)
+           (thread
+             (bt2:make-thread (lambda ()
+                                (unwind-protect
+                                     (setf result (handler-case (funcall read s)
+                                                    (serious-condition (e) e))
+                                           returned (now))
+                                  (bt2:signal-semaphore done)))
+                              :name "io-socket blocked reader")))
+      (sleep 0.3)
+      (let ((stopped (now)))
+        (funcall stop s)
+        (if (bt2:wait-on-semaphore done :timeout 10)
+            (progn (close s :abort t)
+              (values result (- returned stopped)))
+            (progn
+              #+sbcl
+              (ignore-errors
+                (sb-thread:interrupt-thread
+                 (bt2:thread-native-thread thread)
+                 (lambda () (sb-debug:print-backtrace :count 25 :stream *standard-output*)))
+                (sleep 1))
+              (values :still-blocked nil)))))))
+
+(defmacro check-woken ((stop read) expect)
+  `(multiple-value-bind (r secs) (woken-by ,stop ,read)
+     (ok (funcall ,expect r) (format nil "result ~s" r))
+     (ok (and secs (< secs (+ *wake-limit* *wake-slack*)))
+         (format nil "woken after ~@[~,3f s~]" secs))))
+
+(deftest close-from-another-thread-wakes-a-blocked-reader
+  (flet ((abort-close (s) (close s :abort t)))
+    (check-woken (#'abort-close (lambda (s) (read-byte s nil :eof)))
+                 (lambda (r) (eq r :eof)))
+    (check-woken (#'abort-close (lambda (s) (read-sequence (octets 10) s)))
+                 (lambda (r) (eql r 0)))))
+
+(deftest shutdown-from-another-thread-wakes-a-blocked-reader
+  (check-woken (#'deadline-stream-shutdown (lambda (s) (read-byte s nil :eof)))
+               (lambda (r) (eq r :eof)))
+  (check-woken (#'deadline-stream-shutdown (lambda (s) (wait-readable s)))
+               (lambda (r) (eq r t)))
+  (check-woken (#'deadline-stream-shutdown
+                (lambda (s) (list (read-byte s nil :eof) (read-byte s nil :eof))))
+               (lambda (r) (equal r '(:eof :eof)))))
+
+(deftest write-after-shutdown-is-a-socket-error
+  (with-peer (port) #'silent-peer
+    (with-stream (s port)
+      (deadline-stream-shutdown s)
+      (deadline-stream-shutdown s)
+      (let ((r (timed (write-byte 1 s) (finish-output s))))
+        (ok (typep r 'io-socket-error) (format nil "~a" r)))
+      (ok (not (listen s)))
+      (ok (eq :eof (read-byte s nil :eof))))))
+
 (deftest connect-refused-is-a-socket-error
   (let* ((l (listener))
          (port (listener-port l)))

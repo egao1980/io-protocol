@@ -27,6 +27,11 @@
    #:io-close-timeout
    #:io-socket-error
    #:io-socket-error-code
-   #:extend-deadline))
+   #:extend-deadline
+   #:deadline-stream-shutdown
+   #:tls-stream
+   #:wrap-tls
+   #:tls-stream-raw
+   #:tls-stream-ssl-stream))
 
 (in-package #:io-socket)
