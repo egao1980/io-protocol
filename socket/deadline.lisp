@@ -12,6 +12,12 @@ this thread, or NIL. Bind it with WITH-IO-DEADLINE.")
 (defvar *io-deadline-seconds* nil
   "The seconds given to the WITH-IO-DEADLINE that set *IO-DEADLINE*.")
 
+(defvar *io-sbcl-deadline-seconds* nil
+  "SBCL: the SECONDS of the SB-SYS deadline that WITH-IO-DEADLINE put in force
+for *IO-DEADLINE*, or NIL when the SBCL deadline in force is someone else's.
+SB-SYS:SIGNAL-DEADLINE copies the firing deadline's seconds into the
+DEADLINE-TIMEOUT, so this identifies our deadline without reading the clock.")
+
 (declaim (inline %now %seconds->ticks %ticks->seconds))
 
 (defun %now ()
@@ -40,18 +46,38 @@ to SECONDS from now."
   (setf *io-deadline* (+ (%now) (%seconds->ticks seconds))
         *io-deadline-seconds* seconds)
   #+sbcl
-  (when sb-impl::*deadline*
-    ;; SBCL 2.5+: a DEADLINE struct; older releases kept the internal time.
-    (setf sb-impl::*deadline*
-          (if (integerp sb-impl::*deadline*)
-              *io-deadline*
-              (sb-impl::make-deadline *io-deadline* seconds)))))
+  (progn
+    ;; Either the struct below or SBCL's DEFER-DEADLINE restart (invoked with
+    ;; the same SECONDS) carries SECONDS: the extended deadline is still ours.
+    (setf *io-sbcl-deadline-seconds* seconds)
+    (when sb-impl::*deadline*
+      ;; SBCL 2.5+: a DEADLINE struct; older releases kept the internal time.
+      (setf sb-impl::*deadline*
+            (if (integerp sb-impl::*deadline*)
+                *io-deadline*
+                (sb-impl::make-deadline *io-deadline* seconds))))))
 
 #+sbcl
 (defun %translate-sbcl-deadline (condition)
-  "SB-SYS:DEADLINE-TIMEOUT reached while *IO-DEADLINE* has passed → IO-TIMEOUT.
-A deadline someone else set (an outer SB-SYS:WITH-DEADLINE) is declined."
-  (when (and *io-deadline* (>= (%now) *io-deadline*))
+  "SB-SYS:DEADLINE-TIMEOUT from the deadline WITH-IO-DEADLINE set → IO-TIMEOUT.
+A deadline someone else set (an earlier outer or inner SB-SYS:WITH-DEADLINE)
+is declined, unless *IO-DEADLINE* has passed as well."
+  ;; Ownership is decided by deadline identity, not by the clock alone
+  ;; (io-protocol#10). On Linux GET-INTERNAL-REAL-TIME reads
+  ;; CLOCK_MONOTONIC_COARSE (one jiffy, up to 10 ms of lag), while SLEEP and
+  ;; SERVE-EVENT signal the deadline right after a precise nanosleep/poll that
+  ;; was clamped to it, without re-reading the clock. So SBCL can fire OUR
+  ;; deadline while (%NOW) is still a tick or a jiffy short of *IO-DEADLINE*;
+  ;; a clock test then declined it and the bare DEADLINE-TIMEOUT (not an
+  ;; ERROR) escaped every HANDLER-CASE ERROR. SIGNAL-DEADLINE puts the firing
+  ;; deadline's seconds into the condition; CALL-WITH-IO-DEADLINE made that
+  ;; deadline with a seconds value it remembers in *IO-SBCL-DEADLINE-SECONDS*,
+  ;; so a match means SBCL fired the deadline we set — no tolerance to tune.
+  (when (and *io-deadline*
+             (or (and *io-sbcl-deadline-seconds*
+                      (eql (sb-kernel::timeout-seconds condition)
+                           *io-sbcl-deadline-seconds*))
+                 (>= (%now) *io-deadline*)))
     (restart-case
         (error 'io-timeout :operation :wait :seconds *io-deadline-seconds*)
       (extend-deadline (seconds)
@@ -74,9 +100,18 @@ extends an outer deadline: the earliest wins."
          (*io-deadline* (if keep *io-deadline* new))
          (*io-deadline-seconds* (if keep *io-deadline-seconds* seconds)))
     #+sbcl
-    (handler-bind ((sb-sys:deadline-timeout #'%translate-sbcl-deadline))
-      (sb-sys:with-deadline (:seconds (io-deadline-remaining))
-        (funcall thunk)))
+    (let ((outer sb-impl::*deadline*)
+          (remaining (io-deadline-remaining)))
+      (handler-bind ((sb-sys:deadline-timeout #'%translate-sbcl-deadline))
+        (sb-sys:with-deadline (:seconds remaining)
+          ;; WITH-DEADLINE either kept an earlier deadline already in force
+          ;; (still ours only if an enclosing WITH-IO-DEADLINE set it) or bound
+          ;; a new one whose seconds are REMAINING.
+          (let ((*io-sbcl-deadline-seconds*
+                  (if (eql sb-impl::*deadline* outer)
+                      *io-sbcl-deadline-seconds*
+                      remaining)))
+            (funcall thunk)))))
     #-sbcl
     (funcall thunk)))
 
