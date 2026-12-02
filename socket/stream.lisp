@@ -98,9 +98,12 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
               (let ((i start))
                 (setf (aref buf i) b)
                 (incf i)
+                ;; LISTEN is true at EOF on some Lisps: stop at the first NIL.
                 (loop while (and (< i end) (listen us))
-                      do (setf (aref buf i) (read-byte us))
-                         (incf i))
+                      do (let ((next (read-byte us nil nil)))
+                           (unless next (return))
+                           (setf (aref buf i) next)
+                           (incf i)))
                 (- i start))))
       #+ccl
       (ccl::input-timeout () :timeout))))
@@ -286,7 +289,13 @@ signals a timeout."
           (%check-open stream)
           #+sbcl
           (and (%sys-wait fd :input left) t)
-          #-sbcl
+          #+ccl
+          (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
+            (or (listen us)
+                (and (ccl::process-input-wait (ccl::stream-device us :input)
+                                              (and left (round (* 1000 left))))
+                     t)))
+          #-(or sbcl ccl)
           (and (usocket:wait-for-input (deadline-stream-socket stream)
                                        :timeout left :ready-only t)
                t)))))
@@ -298,10 +307,10 @@ IO-CLOSE-TIMEOUT; the socket is closed regardless. ABORT, or a flush that did
 not finish, resets the connection (SO_LINGER 0) so the close never waits."
   (unless (slot-value s 'closed)
     (let ((flushed nil))
+      (declare (ignorable flushed))
       (unwind-protect
-           (progn
-             (unless abort
-               (%flush s 'io-close-timeout))
+           (unless abort
+             (%flush s 'io-close-timeout)
              (setf flushed t))
         (setf (slot-value s 'closed) t)
         #+sbcl
