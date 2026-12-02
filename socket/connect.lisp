@@ -8,10 +8,41 @@
 #+sbcl
 (defun %connect-in-progress-p (condition)
   (or (typep condition 'sb-bsd-sockets:operation-in-progress)
-      (typep condition 'sb-bsd-sockets:interrupted-error)
-      #+win32
-      (member (sb-bsd-sockets::socket-error-errno condition)
-              (list +wsaewouldblock+ +wsaeinprogress+))))
+      (typep condition 'sb-bsd-sockets:interrupted-error)))
+
+#+(and sbcl win32)
+(defun %ws-connect (sock address port)
+  "One connect() of the non-blocking SOCK, its WSA code read at once (%WS-CALL).
+→ (values result code)."
+  (sb-bsd-sockets::with-socket-fd-and-addr (fd sockaddr size (list address port)) sock
+    (%ws-call (sockint::connect fd sockaddr size))))
+
+#+(and sbcl win32)
+(defun %ws-start-connect (sock address port)
+  "Start a non-blocking connect on Windows. → :CONNECTED, :IN-PROGRESS or the
+WSA code of an immediate failure.
+
+io-protocol#15: connect() returned SOCKET_ERROR with WSAGetLastError() 0,
+the expected WSAEWOULDBLOCK lost (sb-bsd-sockets reads it with Lisp code and
+a second foreign call in between). The code is now read at once, and a lost
+one (0) is asked again: a repeated connect() reports the socket's state
+(WSAEALREADY or WSAEINVAL in progress, WSAEISCONN connected, or the real
+error of a connect that never started). Still lost after a few tries: in
+progress, and select() + SO_ERROR (%FINISH-CONNECT) decide."
+  (multiple-value-bind (rv code) (%ws-connect sock address port)
+    (cond ((not (minusp rv)) :connected)
+          ((%retry-wsa-p code) :in-progress)
+          ((plusp code) code)
+          (t
+           (loop repeat 3
+                 do (multiple-value-bind (rv code) (%ws-connect sock address port)
+                      (cond ((not (minusp rv)) (return :connected))
+                            ((= code +wsaeisconn+) (return :connected))
+                            ((or (%retry-wsa-p code) (= code +wsaealready+)
+                                 (= code +wsaeinval+))
+                             (return :in-progress))
+                            ((plusp code) (return code))))
+                 finally (return :in-progress))))))
 
 #+sbcl
 (defun %resolve (host)
@@ -22,7 +53,7 @@
 #+sbcl
 (defun %start-connect (address port nodelay)
   "Start a non-blocking connect to ADDRESS. → (values socket connectedp), or
-(values nil condition) when it failed at once."
+(values nil condition-or-code) when it failed at once."
   (let ((sock (make-instance (if (= 16 (length address))
                                  'sb-bsd-sockets:inet6-socket
                                  'sb-bsd-sockets:inet-socket)
@@ -34,14 +65,21 @@
              (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
            (setf (sb-bsd-sockets:non-blocking-mode sock) t)
            (multiple-value-prog1
-               (handler-case
-                   (progn
-                     (sb-bsd-sockets:socket-connect sock address port)
-                     (values sock t))
-                 (sb-bsd-sockets:socket-error (e)
-                   (if (%connect-in-progress-p e)
-                       (values sock nil)
-                       (values nil e))))
+               #+win32
+             (let ((state (%ws-start-connect sock address port)))
+               (case state
+                 (:connected (values sock t))
+                 (:in-progress (values sock nil))
+                 (t (values nil state))))
+             #-win32
+             (handler-case
+                 (progn
+                   (sb-bsd-sockets:socket-connect sock address port)
+                   (values sock t))
+               (sb-bsd-sockets:socket-error (e)
+                 (if (%connect-in-progress-p e)
+                     (values sock nil)
+                     (values nil e))))
              (setf ok t)))
       (unless ok
         (sb-bsd-sockets:socket-close sock)))))

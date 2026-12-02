@@ -127,13 +127,19 @@
     (defconstant +wsaeintr+ 10004)
     (defconstant +wsaewouldblock+ 10035)
     (defconstant +wsaeinprogress+ 10036)
+    (defconstant +wsaeinval+ 10022)
+    (defconstant +wsaealready+ 10037)
+    (defconstant +wsaeisconn+ 10056)
 
     (defun %wsa-error-name (code)
       (case code
-        (10004 "WSAEINTR") (10035 "WSAEWOULDBLOCK") (10036 "WSAEINPROGRESS")
-        (10038 "WSAENOTSOCK") (10050 "WSAENETDOWN") (10051 "WSAENETUNREACH")
-        (10052 "WSAENETRESET") (10053 "WSAECONNABORTED") (10054 "WSAECONNRESET")
-        (10057 "WSAENOTCONN") (10058 "WSAESHUTDOWN") (10060 "WSAETIMEDOUT")
+        (0 "WSA error code lost")
+        (10004 "WSAEINTR") (10022 "WSAEINVAL") (10035 "WSAEWOULDBLOCK")
+        (10036 "WSAEINPROGRESS") (10037 "WSAEALREADY")
+        (10038 "WSAENOTSOCK") (10049 "WSAEADDRNOTAVAIL") (10050 "WSAENETDOWN")
+        (10051 "WSAENETUNREACH") (10052 "WSAENETRESET") (10053 "WSAECONNABORTED")
+        (10054 "WSAECONNRESET") (10056 "WSAEISCONN") (10057 "WSAENOTCONN")
+        (10058 "WSAESHUTDOWN") (10060 "WSAETIMEDOUT")
         (10061 "WSAECONNREFUSED") (10065 "WSAEHOSTUNREACH")
         (t "WSA error")))
 
@@ -141,25 +147,40 @@
     (defun %retry-wsa-p (code)
       (or (= code +wsaewouldblock+) (= code +wsaeintr+) (= code +wsaeinprogress+)))
 
+    (defmacro %ws-call (form)
+      "Evaluate FORM, one Winsock call returning an integer, and read
+WSAGetLastError() right after it with GC held off. → (values result code),
+CODE 0 unless RESULT is negative (SOCKET_ERROR). The thread's last error is
+cleared by any WinAPI call in between (GC, a safepoint, Lisp work), so even
+then CODE can come back 0 (io-protocol#15): callers read 0 as \"lost\", never
+as success. Only for calls that do not block: GC waits for this form."
+      (let ((rv (gensym "RV")))
+        `(sb-sys:without-gcing
+          (let ((,rv ,form))
+            (values ,rv (if (minusp ,rv) (%wsa-last-error) 0))))))
+
     (defun %sys-recv (fd buf start end)
       (declare (type octets buf) (type fixnum start end))
-      (let ((n (sb-sys:with-pinned-objects (buf)
-                 (%ws-recv fd (sb-sys:sap+ (sb-sys:vector-sap buf) start)
-                           (- end start) 0))))
-        (if (minusp n)
-            (let ((code (%wsa-last-error)))
-              (if (%retry-wsa-p code) nil (%socket-error :recv code)))
-            n)))
+      (multiple-value-bind (n code)
+          (sb-sys:with-pinned-objects (buf)
+            (%ws-call (%ws-recv fd (sb-sys:sap+ (sb-sys:vector-sap buf) start)
+                                (- end start) 0)))
+        (cond ((not (minusp n)) n)
+              ;; 0: the code was lost (%WS-CALL); the caller waits and retries,
+              ;; and a real error shows again.
+              ((or (zerop code) (%retry-wsa-p code)) nil)
+              (t (%socket-error :recv code)))))
 
     (defun %sys-send (fd buf start end)
       (declare (type octets buf) (type fixnum start end))
-      (let ((n (sb-sys:with-pinned-objects (buf)
-                 (%ws-send fd (sb-sys:sap+ (sb-sys:vector-sap buf) start)
-                           (- end start) 0))))
-        (if (minusp n)
-            (let ((code (%wsa-last-error)))
-              (if (%retry-wsa-p code) nil (%socket-error :send code)))
-            n)))
+      (multiple-value-bind (n code)
+          (sb-sys:with-pinned-objects (buf)
+            (%ws-call (%ws-send fd (sb-sys:sap+ (sb-sys:vector-sap buf) start)
+                                (- end start) 0)))
+        (cond ((not (minusp n)) n)
+              ;; 0: lost code, as in %SYS-RECV
+              ((or (zerop code) (%retry-wsa-p code)) nil)
+              (t (%socket-error :send code)))))
 
     (defun %ws-select-once (fd direction seconds &optional wake)
       "One select() of at most SECONDS. A failed non-blocking connect shows in
@@ -170,27 +191,37 @@ or NIL, is watched for reading as well: a datagram on it ends the wait
                             (wset (sb-alien:struct %ws-fd-set))
                             (eset (sb-alien:struct %ws-fd-set))
                             (tv (sb-alien:struct %ws-timeval)))
-        (let ((nr 0))
-          (flet ((add-read (s)
-                   (setf (sb-alien:deref (sb-alien:slot rset 'array) nr) s)
-                   (incf nr)))
-            (when (eq direction :input) (add-read fd))
-            (when wake (add-read wake)))
-          (setf (sb-alien:slot rset 'count) nr
-                (sb-alien:slot wset 'count) 1
-                (sb-alien:deref (sb-alien:slot wset 'array) 0) fd
-                (sb-alien:slot eset 'count) 1
-                (sb-alien:deref (sb-alien:slot eset 'array) 0) fd)
-          (multiple-value-bind (sec frac) (floor (max 0 seconds))
-            (setf (sb-alien:slot tv 'sec) sec
-                  (sb-alien:slot tv 'usec) (min 999999 (floor (* frac 1000000)))))
-          (let ((rv (%ws-select 0
-                                (if (plusp nr) (sb-alien:addr rset) nil)
-                                (if (eq direction :input) nil (sb-alien:addr wset))
-                                (if (eq direction :connect) (sb-alien:addr eset) nil)
-                                (sb-alien:addr tv))))
+        (flet ((select (seconds)
+                 ;; select() rewrites the sets: fill them for every call
+                 (let ((nr 0))
+                   (flet ((add-read (s)
+                            (setf (sb-alien:deref (sb-alien:slot rset 'array) nr) s)
+                            (incf nr)))
+                     (when (eq direction :input) (add-read fd))
+                     (when wake (add-read wake)))
+                   (setf (sb-alien:slot rset 'count) nr
+                         (sb-alien:slot wset 'count) 1
+                         (sb-alien:deref (sb-alien:slot wset 'array) 0) fd
+                         (sb-alien:slot eset 'count) 1
+                         (sb-alien:deref (sb-alien:slot eset 'array) 0) fd)
+                   (multiple-value-bind (sec frac) (floor (max 0 seconds))
+                     (setf (sb-alien:slot tv 'sec) sec
+                           (sb-alien:slot tv 'usec) (min 999999 (floor (* frac 1000000)))))
+                   (%ws-select 0
+                               (if (plusp nr) (sb-alien:addr rset) nil)
+                               (if (eq direction :input) nil (sb-alien:addr wset))
+                               (if (eq direction :connect) (sb-alien:addr eset) nil)
+                               (sb-alien:addr tv)))))
+          ;; A blocking select() cannot run inside %WS-CALL (GC would wait for
+          ;; it), so its code is read after. When that code is lost (0), poll
+          ;; once more without blocking, inside %WS-CALL.
+          (let ((rv (select seconds)))
             (when (minusp rv)
-              (%socket-error :select (%wsa-last-error)))
+              (let ((code (%wsa-last-error)))
+                (when (zerop code)
+                  (multiple-value-setq (rv code) (%ws-call (select 0))))
+                (when (minusp rv)
+                  (%socket-error :select code))))
             (plusp rv)))))
 
     (defun %sys-wait (fd direction seconds &optional wake)
