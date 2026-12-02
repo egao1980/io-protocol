@@ -1,0 +1,217 @@
+(in-package #:io-socket/tests)
+
+;;; --- reads ---------------------------------------------------------------------
+
+(deftest silent-peer-read-byte-times-out
+  (with-peer (port) #'silent-peer
+    (with-stream (s port :read-timeout 0.5)
+      (multiple-value-bind (r secs) (timed (read-byte s))
+        (ok (typep r 'io-read-timeout) "io-read-timeout")
+        (ok (typep r 'io-protocol:io-error) "an io-error")
+        (ok (typep r 'stream-error) "a stream-error")
+        (ok (eq :read (io-timeout-operation r)))
+        (ok (eql 0.5 (io-timeout-seconds r)))
+        (ok (eq s (stream-error-stream r)))
+        (ok (<= 0.45 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs))))))
+
+(deftest silent-peer-read-sequence-times-out
+  (with-peer (port) (lambda (conn release)
+                      (let ((out (usocket:socket-stream conn)))
+                        (write-sequence (octets 10 7) out)
+                        (force-output out)
+                        (hold release)))
+    (with-stream (s port :read-timeout 0.5)
+      (let ((buf (octets 100)))
+        (multiple-value-bind (r secs) (timed (read-sequence buf s))
+          (ok (typep r 'io-read-timeout))
+          (ok (<= 0.45 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs))
+          (ok (= 7 (aref buf 9)) "the octets that came are in the buffer"))))))
+
+(deftest peer-close-is-eof-not-timeout
+  (with-peer (port) (lambda (conn release)
+                      (declare (ignore release))
+                      (let ((out (usocket:socket-stream conn)))
+                        (write-sequence (octets 3 9) out)
+                        (force-output out)))
+    (with-stream (s port :read-timeout 5)
+      (multiple-value-bind (r secs)
+          (timed (list (read-byte s) (read-byte s nil :eof)
+                       (let ((buf (octets 10)))
+                         (read-sequence buf s))
+                       (read-byte s nil :eof)))
+        (ok (equal '(9 9 1 :eof) r) (format nil "~s" r))
+        (ok (< secs 4))))))
+
+(deftest slow-drip-inside-idle-window-but-deadline-fires
+  (with-peer (port) (lambda (conn release)
+                      (let ((out (usocket:socket-stream conn)))
+                        (loop repeat 60 until (car release)
+                              do (write-byte 1 out)
+                                 (force-output out)
+                                 (sleep 0.1))))
+    (with-stream (s port :read-timeout 0.5)
+      (let ((count 0))
+        (multiple-value-bind (r secs)
+            (timed (with-io-deadline (1.2)
+                     (loop (read-byte s) (incf count))))
+          (ok (typep r 'io-read-timeout) (format nil "~a" r))
+          (ok (eql 1.2 (io-timeout-seconds r)) "the deadline's seconds")
+          (ok (>= count 4) (format nil "~d octets before the deadline" count))
+          (ok (<= 1.1 secs (+ 1.2 *slack*)) (format nil "~,3f s" secs)))))))
+
+(deftest nested-deadlines-take-the-earliest
+  (with-peer (port) #'silent-peer
+    (with-stream (s port)
+      (multiple-value-bind (r secs)
+          (timed (with-io-deadline (10) (with-io-deadline (0.4) (read-byte s))))
+        (ok (typep r 'io-read-timeout))
+        (ok (eql 0.4 (io-timeout-seconds r)))
+        (ok (<= 0.35 secs (+ 0.4 *slack*)) (format nil "inner earlier: ~,3f s" secs)))
+      (multiple-value-bind (r secs)
+          (timed (with-io-deadline (0.4) (with-io-deadline (10) (read-byte s))))
+        (ok (typep r 'io-read-timeout))
+        (ok (eql 0.4 (io-timeout-seconds r)))
+        (ok (<= 0.35 secs (+ 0.4 *slack*)) (format nil "outer earlier: ~,3f s" secs))))))
+
+(deftest extend-deadline-restart
+  ;; idle window: the peer writes after 0.6 s, the timeout is 0.3 s
+  (with-peer (port) (lambda (conn release)
+                      (declare (ignore release))
+                      (sleep 0.6)
+                      (write-byte 42 (usocket:socket-stream conn))
+                      (force-output (usocket:socket-stream conn))
+                      (sleep 1))
+    (with-stream (s port :read-timeout 0.3)
+      (let ((extended 0))
+        (let ((r (handler-case
+                     (handler-bind ((io-read-timeout
+                                      (lambda (c)
+                                        (incf extended)
+                                        (extend-deadline 1 c))))
+                       (read-byte s))
+                   (error (e) e))))
+          (ok (eql 42 r) (format nil "~a" r))
+          (ok (= 1 extended))))))
+  ;; absolute deadline
+  (with-peer (port) (lambda (conn release)
+                      (declare (ignore release))
+                      (sleep 0.6)
+                      (write-byte 43 (usocket:socket-stream conn))
+                      (force-output (usocket:socket-stream conn))
+                      (sleep 1))
+    (with-stream (s port)
+      (let ((extended 0))
+        (let ((r (handler-case
+                     (handler-bind ((io-timeout
+                                      (lambda (c)
+                                        (incf extended)
+                                        (extend-deadline 1 c))))
+                       (with-io-deadline (0.3) (read-byte s)))
+                   (error (e) e))))
+          (ok (eql 43 r) (format nil "~a" r))
+          (ok (= 1 extended)))))))
+
+(deftest wait-readable-and-listen
+  (with-peer (port) (lambda (conn release)
+                      (sleep 0.5)
+                      (write-byte 5 (usocket:socket-stream conn))
+                      (force-output (usocket:socket-stream conn))
+                      (hold release))
+    (with-stream (s port :read-timeout 5)
+      (ok (not (listen s)) "nothing yet")
+      (multiple-value-bind (r secs) (timed (wait-readable s :timeout 0.1))
+        (ok (null r))
+        (ok (< secs (+ 0.1 *slack*))))
+      (ok (eq t (wait-readable s :timeout 5)))
+      (ok (listen s))
+      (ok (= 5 (read-byte s))))))
+
+(deftest echo-round-trip
+  (let ((data (make-array 300000 :element-type '(unsigned-byte 8))))
+    (dotimes (i (length data)) (setf (aref data i) (mod (* i 7) 256)))
+    (with-peer (port) (echo-peer 1000)
+      (with-stream (s port :read-timeout 5 :write-timeout 5)
+        (let ((back (octets (length data))))
+          ;; the peer echoes 1000-octet chunks; write in pieces as it reads
+          (loop for start from 0 below (length data) by 30000
+                for end = (min (length data) (+ start 30000))
+                do (write-sequence data s :start start :end end)
+                   (force-output s)
+                   (read-sequence back s :start start :end end))
+          (ok (equalp data back)))
+        (dotimes (i 1000) (write-byte (mod i 256) s))
+        (finish-output s)
+        (ok (loop for i below 1000 always (= (mod i 256) (read-byte s)))
+            "byte-wise write and read")))))
+
+;;; --- writes and close ------------------------------------------------------------
+
+(defun fill-until-timeout (s)
+  "Write 16 MB to a peer that never reads. → the condition and seconds."
+  (timed (write-sequence (octets (* 16 1024 1024)) s)
+         (finish-output s)))
+
+(deftest deaf-peer-write-times-out
+  (with-peer (port) #'deaf-peer
+    (with-stream (s port :write-timeout 0.5)
+      (multiple-value-bind (r secs) (fill-until-timeout s)
+        (ok (typep r 'io-write-timeout) (format nil "~a" r))
+        (ok (eq :write (io-timeout-operation r)))
+        (ok (< secs (+ 0.5 *slack* 3)) (format nil "~,3f s" secs))))))
+
+(deftest close-on-deaf-peer-is-bounded
+  (with-peer (port) #'deaf-peer
+    (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5 :write-timeout 0.5)))
+      (fill-until-timeout s)
+      (write-sequence (octets 1000) s)  ; buffered, unsent
+      (multiple-value-bind (r secs) (timed (close s))
+        (ok (typep r 'io-close-timeout) (format nil "~a" r))
+        (ok (< secs (+ 0.5 *slack*)) (format nil "~,3f s" secs))
+        (ok (not (open-stream-p s)) "closed anyway"))))
+  (with-peer (port) #'deaf-peer
+    (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5 :write-timeout 0.5)))
+      (fill-until-timeout s)
+      (write-sequence (octets 1000) s)
+      (multiple-value-bind (r secs) (timed (close s :abort t))
+        (ok (eq t r))
+        (ok (< secs 0.5) (format nil "abort: ~,3f s" secs))
+        (ok (not (open-stream-p s)))))))
+
+;;; --- connect -------------------------------------------------------------------
+
+(defun try-connect-timeout (host port tries)
+  "Connect up to TRIES times with a 0.5 s connect timeout, keeping what
+connects open. → the first IO-CONNECT-TIMEOUT and its seconds, or NIL and the
+last result."
+  (let ((open nil))
+    (unwind-protect
+         (loop repeat tries
+               do (multiple-value-bind (r secs)
+                      (timed (socket-connect host port :connect-timeout 0.5))
+                    (cond ((typep r 'deadline-stream) (push r open))
+                          ((typep r 'io-connect-timeout) (return (values r secs)))
+                          (t (return (values nil r))))))
+      (dolist (s open) (close s :abort t)))))
+
+(deftest connect-times-out
+  ;; A full backlog drops SYNs on Linux and macOS; Windows refuses instead, so
+  ;; a blackholed address is tried next.
+  (multiple-value-bind (r secs)
+      (let ((l (listener :backlog 1)))
+        (unwind-protect (try-connect-timeout "127.0.0.1" (listener-port l) 64)
+          (usocket:socket-close l)))
+    (unless r
+      (multiple-value-setq (r secs) (try-connect-timeout "10.255.255.1" 9 1)))
+    (if (typep r 'io-connect-timeout)
+        (progn
+          (ok (eq :connect (io-timeout-operation r)))
+          (ok (null (stream-error-stream r)))
+          (ok (<= 0.45 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs)))
+        (skip (format nil "no connect hangs here (full backlog, blackhole): ~a" secs)))))
+
+(deftest connect-refused-is-a-socket-error
+  (let* ((l (listener))
+         (port (listener-port l)))
+    (usocket:socket-close l)
+    (let ((r (timed (socket-connect "127.0.0.1" port :connect-timeout 5))))
+      (ok (typep r 'io-socket-error) (format nil "~a" r)))))
