@@ -76,3 +76,18 @@
                          (with-io-deadline (0.05) (sleep 0.2)))))))
     (ok (eq :value r) (format nil "~a" r))
     (ok (= 1 extended))))
+
+#+sbcl
+(deftest extend-deadline-handler-inside-does-not-see-a-wait-timeout
+  ;; README: the :WAIT IO-TIMEOUT is signalled from io-socket's own handler,
+  ;; where only handlers bound outside WITH-IO-DEADLINE are active.
+  (let* ((inside 0)
+         (r (outcome (lambda ()
+                       (with-io-deadline (0.05)
+                         (handler-bind ((io-timeout
+                                          (lambda (c)
+                                            (incf inside)
+                                            (extend-deadline 0.5 c))))
+                           (sleep 0.2)))))))
+    (ok (eq :io-timeout r) (format nil "~a" r))
+    (ok (= 0 inside))))

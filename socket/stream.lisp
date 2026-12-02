@@ -330,6 +330,31 @@ Each send restarts the write timeout's idle window."
            #-sbcl
            (listen (usocket:socket-stream (deadline-stream-socket s)))))))
 
+(defun deadline-stream-buffered-input (stream)
+  "Octets STREAM has read from its socket into its input buffer and not yet
+handed out: a READ-BYTE or READ-SEQUENCE of at most this many octets does not
+touch the socket. Never blocks. 0 once closed."
+  (check-type stream deadline-stream)
+  (with-slots (ipos iend closed) stream
+    (if closed 0 (- iend ipos))))
+
+(defun deadline-stream-pending-input (stream)
+  "Octets the peer sent that STREAM holds unread: its buffered input
+(DEADLINE-STREAM-BUFFERED-INPUT) plus what the kernel holds on the descriptor
+(FIONREAD; macOS SO_NREAD; Windows ioctlsocket FIONREAD). Unlike the kernel
+count alone, it does not drop when LISTEN or a read pulls octets into the
+buffer: it only falls as octets are consumed. Never blocks. Signals
+IO-SOCKET-ERROR on a closed stream or when the kernel call fails.
+→ (values total kernel-count). Outside SBCL the kernel count is not known:
+→ (values buffered NIL)."
+  (check-type stream deadline-stream)
+  (%check-open stream)
+  #+sbcl
+  (let ((kernel (%sys-nread (slot-value stream 'fd))))
+    (values (+ (deadline-stream-buffered-input stream) kernel) kernel))
+  #-sbcl
+  (values (deadline-stream-buffered-input stream) nil))
+
 (defun wait-readable (stream &key timeout)
   "Wait until STREAM has an octet (or EOF) to read, at most TIMEOUT seconds and
 never past *IO-DEADLINE*. → T when readable, NIL when the time ran out. Never
