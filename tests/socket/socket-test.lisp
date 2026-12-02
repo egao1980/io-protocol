@@ -147,9 +147,14 @@
 ;;; --- writes and close ------------------------------------------------------------
 
 (defun fill-until-timeout (s)
-  "Write 16 MB to a peer that never reads. → the condition and seconds."
-  (timed (write-sequence (octets (* 16 1024 1024)) s)
-         (finish-output s)))
+  "Write 16 MB chunks to a peer that never reads until the write times out (at
+most 8 chunks). Windows takes one whole large send into the kernel when its
+send buffer is not full, so a single 16 MB write can succeed there.
+→ the condition (or T) and seconds."
+  (timed (loop repeat 8
+               do (write-sequence (octets (* 16 1024 1024)) s)
+                  (finish-output s)
+               finally (return t))))
 
 (deftest deaf-peer-write-times-out
   (with-peer (port) #'deaf-peer
