@@ -149,15 +149,15 @@
 
     (defmacro %ws-call (form)
       "Evaluate FORM, one Winsock call returning an integer, and read
-WSAGetLastError() right after it with GC held off. → (values result code),
-CODE 0 unless RESULT is negative (SOCKET_ERROR). The thread's last error is
-cleared by any WinAPI call in between (GC, a safepoint, Lisp work), so even
-then CODE can come back 0 (io-protocol#15): callers read 0 as \"lost\", never
-as success. Only for calls that do not block: GC waits for this form."
+WSAGetLastError() in the very next form. → (values result code), CODE 0
+unless RESULT is negative (SOCKET_ERROR). The thread's last error can still
+be cleared in between (SBCL's foreign-call return and safepoint work), so
+CODE can come back 0 after a failure (io-protocol#15): callers read 0 as
+\"lost\", never as success. (SB-SYS:WITHOUT-GCING here starved the GC of an
+allocating thread on Windows: heap exhausted.)"
       (let ((rv (gensym "RV")))
-        `(sb-sys:without-gcing
-          (let ((,rv ,form))
-            (values ,rv (if (minusp ,rv) (%wsa-last-error) 0))))))
+        `(let ((,rv ,form))
+           (values ,rv (if (minusp ,rv) (%wsa-last-error) 0)))))
 
     (defun %sys-recv (fd buf start end)
       (declare (type octets buf) (type fixnum start end))
@@ -212,16 +212,13 @@ or NIL, is watched for reading as well: a datagram on it ends the wait
                                (if (eq direction :input) nil (sb-alien:addr wset))
                                (if (eq direction :connect) (sb-alien:addr eset) nil)
                                (sb-alien:addr tv)))))
-          ;; A blocking select() cannot run inside %WS-CALL (GC would wait for
-          ;; it), so its code is read after. When that code is lost (0), poll
-          ;; once more without blocking, inside %WS-CALL.
-          (let ((rv (select seconds)))
+          ;; A lost code (0, %WS-CALL): poll once more without blocking; a real
+          ;; failure shows again, with its code this time.
+          (multiple-value-bind (rv code) (%ws-call (select seconds))
+            (when (and (minusp rv) (zerop code))
+              (multiple-value-setq (rv code) (%ws-call (select 0))))
             (when (minusp rv)
-              (let ((code (%wsa-last-error)))
-                (when (zerop code)
-                  (multiple-value-setq (rv code) (%ws-call (select 0))))
-                (when (minusp rv)
-                  (%socket-error :select code))))
+              (%socket-error :select code))
             (plusp rv)))))
 
     (defun %sys-wait (fd direction seconds &optional wake)
