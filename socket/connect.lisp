@@ -1,0 +1,120 @@
+(in-package #:io-socket)
+
+;;;; SOCKET-CONNECT: a TCP connect bounded by CONNECT-TIMEOUT and *IO-DEADLINE*.
+;;;; SBCL: a non-blocking connect per resolved address, then a wait for the
+;;;; socket to become writable (Windows: or failed). Elsewhere: usocket's own
+;;;; connect timeout.
+
+#+sbcl
+(defun %connect-in-progress-p (condition)
+  (or (typep condition 'sb-bsd-sockets:operation-in-progress)
+      (typep condition 'sb-bsd-sockets:interrupted-error)
+      #+win32
+      (member (sb-bsd-sockets::socket-error-errno condition)
+              (list +wsaewouldblock+ +wsaeinprogress+))))
+
+#+sbcl
+(defun %resolve (host)
+  (if (and (vectorp host) (member (length host) '(4 16)))
+      (list host)
+      (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host)))))
+
+#+sbcl
+(defun %start-connect (address port nodelay)
+  "Start a non-blocking connect to ADDRESS. → (values socket connectedp), or
+(values nil condition) when it failed at once."
+  (let ((sock (make-instance (if (= 16 (length address))
+                                 'sb-bsd-sockets:inet6-socket
+                                 'sb-bsd-sockets:inet-socket)
+                             :type :stream :protocol :tcp))
+        (ok nil))
+    (unwind-protect
+         (progn
+           (when nodelay
+             (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
+           (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+           (multiple-value-prog1
+               (handler-case
+                   (progn
+                     (sb-bsd-sockets:socket-connect sock address port)
+                     (values sock t))
+                 (sb-bsd-sockets:socket-error (e)
+                   (if (%connect-in-progress-p e)
+                       (values sock nil)
+                       (values nil e))))
+             (setf ok t)))
+      (unless ok
+        (sb-bsd-sockets:socket-close sock)))))
+
+#+sbcl
+(defun %finish-connect (sock connect-timeout end)
+  "Wait until SOCK's connect completes, by END (absolute) and *IO-DEADLINE*.
+→ SOCK, or NIL with the SO_ERROR code when it failed."
+  (let ((fd (sb-bsd-sockets:socket-file-descriptor sock)))
+    (loop
+      (let* ((stop (%earliest end *io-deadline*))
+             (left (and stop (%ticks->seconds (- stop (%now))))))
+        (cond ((and left (<= left 0))
+               (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
+              ((%sys-wait fd :connect left)
+               (let ((code (sb-bsd-sockets:sockopt-error sock)))
+                 (return (if (zerop code) (values sock nil) (values nil code))))))))))
+
+#+sbcl
+(defun %connect-sbcl (host port connect-timeout nodelay)
+  (let ((end (%idle-end connect-timeout))
+        (last nil))
+    (dolist (address (%resolve host))
+      (multiple-value-bind (sock state) (%start-connect address port nodelay)
+        (if (null sock)
+            (setf last state)
+            (let ((done nil))
+              (unwind-protect
+                   (multiple-value-bind (ready code)
+                       (if state (values sock nil) (%finish-connect sock connect-timeout end))
+                     (if ready
+                         (progn (setf done t)
+                                (return-from %connect-sbcl sock))
+                         (setf last code)))
+                (unless done
+                  (sb-bsd-sockets:socket-close sock)))))))
+    (error 'io-socket-error
+           :code (if (integerp last) last (and last (sb-bsd-sockets::socket-error-errno last)))
+           :message (format nil "connect to ~a:~a failed~@[: ~a~]" host port
+                            (if (integerp last)
+                                #-win32 (sb-int:strerror last)
+                                #+win32 (%wsa-error-name last)
+                                last)))))
+
+(defun socket-connect (host port &key connect-timeout read-timeout write-timeout
+                                      (nodelay t))
+  "Connect to HOST:PORT over TCP. → a DEADLINE-STREAM. CONNECT-TIMEOUT bounds the
+connect (IO-CONNECT-TIMEOUT); READ-TIMEOUT and WRITE-TIMEOUT are idle windows
+for later I/O. All three are seconds or NIL (no bound), and *IO-DEADLINE*
+bounds every wait. NODELAY disables Nagle's algorithm."
+  (check-type connect-timeout (or null (real 0)))
+  #+sbcl
+  (let* ((sock (%connect-sbcl host port connect-timeout nodelay))
+         (usock (usocket::make-stream-socket
+                 :socket sock
+                 :stream (sb-bsd-sockets:socket-make-stream
+                          sock :input t :output t :buffering :full
+                               :element-type '(unsigned-byte 8)))))
+    (wrap-socket usock :read-timeout read-timeout :write-timeout write-timeout))
+  #-sbcl
+  (let ((end (%idle-end connect-timeout)))
+    (loop
+      (let* ((stop (%earliest end *io-deadline*))
+             (left (and stop (%ticks->seconds (- stop (%now))))))
+        (if (and left (<= left 0))
+            (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
+            (handler-case
+                (return
+                  (wrap-socket (usocket:socket-connect host port
+                                                       :element-type '(unsigned-byte 8)
+                                                       :timeout left
+                                                       :nodelay nodelay)
+                               :read-timeout read-timeout
+                               :write-timeout write-timeout))
+              (usocket:timeout-error ()
+                (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))))))))

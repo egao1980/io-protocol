@@ -9,4 +9,20 @@ on:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        system:
+          - io-protocol
+          - io-socket
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+    with:
+      system: ${{ matrix.system }}
+
+  # deadline-stream vs usocket fd-stream numbers (io-socket/bench test-op
+  # prints them; it never fails on a ratio).
+  bench:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+    with:
+      system: io-socket/bench
+      os-json: '["ubuntu-latest"]'

@@ -1,13 +1,11 @@
 name: Publish checkout
 
+# One package per system, each tagged with its own .asd :version (json-protocol
+# shape). Bump the .asd to release.
+
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "OCI tag (empty → .asd :version)"
-        required: false
-        default: ""
-        type: string
       packager_version:
         description: "Packager image version"
         required: false
@@ -16,9 +14,15 @@ on:
 
 jobs:
   publish:
+    strategy:
+      fail-fast: false
+      matrix:
+        system:
+          - io-protocol
+          - io-socket
     uses: egao1980/cl-repository/.github/workflows/publish-source.yml@main
     with:
-      version: ${{ inputs.version }}
+      system: ${{ matrix.system }}
       packager-version: ${{ inputs.packager_version }}
     permissions:
       contents: read
