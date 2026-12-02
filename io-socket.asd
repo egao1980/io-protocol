@@ -29,6 +29,7 @@
                (:file "socket-test")
                (:file "tls-test")
                (:file "tls-stress-test")
+               (:file "connect-stress-test")
                (:file "deadline-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
