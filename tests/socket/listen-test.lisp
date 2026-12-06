@@ -1,0 +1,220 @@
+(in-package #:io-socket/tests)
+
+;;; io-protocol#19: SOCKET-LISTEN / SOCKET-ACCEPT → deadline-stream, close from
+;;; another thread wakes a waiting accept, TLS accept. Loopback only; every
+;;; thread join has a deadline (JOIN-WITHIN).
+
+(defun join-within (task seconds)
+  "TASK from SPAWN: → its result, or :STILL-RUNNING after SECONDS."
+  (if (finished-p task seconds) (second task) :still-running))
+
+(defun ipv6-loopback-p ()
+  "True when this host can listen on ::1."
+  (handler-case (progn (close-listener (socket-listen "::1" 0)) t)
+    (error () nil)))
+
+(defmacro with-test-listener ((var host &rest keys) &body body)
+  `(let ((,var (socket-listen ,host 0 ,@keys)))
+     (unwind-protect (progn ,@body)
+       (close-listener ,var))))
+
+(defmacro with-stream* ((var host port &rest keys) &body body)
+  `(let ((,var (socket-connect ,host ,port :connect-timeout 5 ,@keys)))
+     (unwind-protect (progn ,@body)
+       (close ,var :abort t))))
+
+(defun round-trip (host family)
+  "Listen on HOST, connect, accept, one octet each way. FAMILY: the address
+length, 4 or 16."
+  (with-test-listener (l host)
+    (let ((port (socket-listener-port l)))
+      (ok (plusp port) (format nil "ephemeral port ~a" port))
+      (ok (= family (length (socket-listener-host l)))
+          (format nil "bound to ~a" (socket-listener-host l)))
+      (let* ((client (spawn "listen-test client"
+                            (lambda ()
+                              (with-stream* (c host port :read-timeout 5)
+                                (write-byte 7 c)
+                                (force-output c)
+                                (read-byte c)))))
+             (s (handler-case (socket-accept l :timeout 5 :read-timeout 5 :write-timeout 5)
+                  (io-timeout (e)
+                    (fail (format nil "~a; client: ~a" e (join-within client 1)))
+                    (return-from round-trip)))))
+        (progn
+          (ok (typep s 'deadline-stream))
+          (unwind-protect
+               (progn
+                 (ok (eql 7 (read-byte s)))
+                 (write-byte 9 s)
+                 (force-output s)
+                 (ok (eql 9 (join-within client 5)) "client got the reply"))
+            (close s :abort t)))))))
+
+(deftest listen-accept-round-trip-ipv4
+  (round-trip "127.0.0.1" 4))
+
+(deftest listen-accept-round-trip-ipv6
+  (if (ipv6-loopback-p)
+      (round-trip "::1" 16)
+      (skip "no IPv6 loopback on this host")))
+
+(deftest accept-times-out
+  (with-test-listener (l "127.0.0.1")
+    (multiple-value-bind (r secs) (timed (socket-accept l :timeout 0.5))
+      (ok (typep r 'io-accept-timeout) (format nil "~a" r))
+      (ok (typep r 'io-timeout))
+      (ok (typep r 'io-protocol:io-error))
+      (ok (eq :accept (io-timeout-operation r)))
+      (ok (eql 0.5 (io-timeout-seconds r)))
+      (ok (<= 0.45 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs)))))
+
+(deftest accept-bounded-by-io-deadline
+  (with-test-listener (l "127.0.0.1")
+    (multiple-value-bind (r secs) (timed (with-io-deadline (0.4) (socket-accept l)))
+      (ok (typep r 'io-accept-timeout) (format nil "~a" r))
+      (ok (eql 0.4 (io-timeout-seconds r)))
+      (ok (<= 0.35 secs (+ 0.4 *slack*)) (format nil "~,3f s" secs)))))
+
+(deftest accept-extend-deadline-restart
+  (with-test-listener (l "127.0.0.1")
+    (let* ((port (socket-listener-port l))
+           (client (spawn "late client"
+                          (lambda ()
+                            (sleep 0.6)
+                            (with-stream* (c "127.0.0.1" port)
+                              (write-byte 1 c)
+                              (force-output c)
+                              (sleep 0.5)
+                              t))))
+           (extended 0))
+      (let ((s (handler-bind ((io-accept-timeout
+                                (lambda (c)
+                                  (incf extended)
+                                  (extend-deadline 2 c))))
+                 (socket-accept l :timeout 0.3))))
+        (unwind-protect
+             (progn
+               (ok (typep s 'deadline-stream))
+               (ok (= 1 extended))
+               (ok (eql 1 (read-byte s))))
+          (close s :abort t)))
+      (ok (eq t (join-within client 5))))))
+
+(deftest close-listener-wakes-a-waiting-accept
+  ;; Linux: close() of a listening descriptor does not wake a thread blocked in
+  ;; accept()/poll(). CLOSE-LISTENER must, on every OS.
+  (let* ((l (socket-listen "127.0.0.1" 0))
+         (acceptor (spawn "blocked acceptor"
+                          (lambda () (list :returned (socket-accept l))))))
+    (sleep 0.3)
+    (ok (eq :running (second acceptor)) "accept is waiting")
+    (let ((start (now)))
+      (multiple-value-bind (r secs) (timed (close-listener l))
+        (ok (eq t r))
+        (ok (< secs (+ 1 *slack*)) (format nil "close took ~,3f s" secs)))
+      (let ((r (join-within acceptor 3))
+            (woke (- (now) start)))
+        (ok (equal '(:returned nil) r) (format nil "accept → ~s" r))
+        ;; under the 0.5 s fallback slice: the wake did it
+        (ok (< woke 0.45) (format nil "acceptor left after ~,3f s" woke))))
+    (ok (null (socket-accept l :timeout 1)) "accept after close → NIL")
+    (ok (eq t (close-listener l)) "close is idempotent")))
+
+(deftest close-listener-wakes-several-acceptors
+  (let* ((l (socket-listen "127.0.0.1" 0))
+         (tasks (loop for i below 3
+                      collect (spawn (format nil "acceptor ~d" i)
+                                     (lambda () (list :returned (socket-accept l)))))))
+    (sleep 0.3)
+    (close-listener l)
+    (dolist (task tasks)
+      (ok (equal '(:returned nil) (join-within task 3))))))
+
+(deftest close-listener-wakes-a-waiting-accept-ipv6
+  (if (not (ipv6-loopback-p))
+      (skip "no IPv6 loopback on this host")
+      (let* ((l (socket-listen "::1" 0))
+             (acceptor (spawn "blocked v6 acceptor"
+                              (lambda () (list :returned (socket-accept l))))))
+        (sleep 0.3)
+        (close-listener l)
+        (ok (equal '(:returned nil) (join-within acceptor 3))))))
+
+(deftest listen-on-a-busy-port-is-a-socket-error
+  (with-test-listener (l "127.0.0.1")
+    (let ((r (handler-case (close-listener (socket-listen "127.0.0.1" (socket-listener-port l)
+                                                          :reuse-address nil))
+               (error (e) e))))
+      (ok (typep r 'io-socket-error) (format nil "~a" r)))))
+
+(deftest with-listener-closes
+  (let (saved)
+    (with-listener (l "127.0.0.1" 0)
+      (setf saved l)
+      (ok (open-listener-p l)))
+    (ng (open-listener-p saved))))
+
+;;; --- TLS accept ------------------------------------------------------------
+
+(deftest tls-accept-round-trip
+  (let ((ready (tls-ready-p)))
+    (cond
+      ((not (eq ready t)) (skip ready))
+      #-sbcl
+      (t (skip "io-socket/tls is SBCL only"))
+      #+sbcl
+      (t
+       (with-test-listener (l "127.0.0.1")
+         (let* ((port (socket-listener-port l))
+                (client
+                  (spawn "tls client"
+                         (lambda ()
+                           (let* ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
+                                                                        :read-timeout 5
+                                                                        :write-timeout 5))
+                                  (tls (wrap-tls
+                                        (with-io-deadline (5)
+                                          (cl+ssl:make-ssl-client-stream
+                                           (deadline-stream-fd raw)
+                                           :hostname "localhost" :verify nil))
+                                        raw)))
+                             (unwind-protect
+                                  (progn
+                                    (write-sequence (octets 3 5) tls)
+                                    (force-output tls)
+                                    (let ((buf (octets 3)))
+                                      (read-sequence buf tls)
+                                      (coerce buf 'list)))
+                               (close tls :abort t)))))))
+           (let ((s (tls-accept l :certificate (cert-path "server.crt")
+                                  :key (cert-path "server.key")
+                                  :timeout 5 :handshake-timeout 5
+                                  :read-timeout 5 :write-timeout 5)))
+             (ok (typep s 'tls-stream))
+             (unwind-protect
+                  (let ((buf (octets 3)))
+                    (read-sequence buf s)
+                    (ok (equalp #(5 5 5) buf))
+                    (write-sequence (octets 3 6) s)
+                    (force-output s))
+               (close s)))
+           (ok (equal '(6 6 6) (join-within client 5)))))))))
+
+(deftest tls-accept-handshake-is-bounded
+  ;; a client that connects and never says hello
+  (let ((ready (tls-ready-p)))
+    (cond
+      ((not (eq ready t)) (skip ready))
+      #-sbcl
+      (t (skip "io-socket/tls is SBCL only"))
+      #+sbcl
+      (t
+       (with-test-listener (l "127.0.0.1")
+         (with-stream* (c "127.0.0.1" (socket-listener-port l))
+           (multiple-value-bind (r secs)
+               (timed (tls-accept l :certificate (cert-path "server.crt")
+                                    :key (cert-path "server.key")
+                                    :timeout 5 :handshake-timeout 0.5))
+             (ok (typep r 'io-timeout) (format nil "~a" r))
+             (ok (<= 0.4 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs)))))))))

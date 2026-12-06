@@ -12,6 +12,17 @@
    #:deadline-stream-read-timeout
    #:deadline-stream-write-timeout
    #:wait-readable
+   ;; listeners
+   #:socket-listener
+   #:socket-listen
+   #:socket-accept
+   #:close-listener
+   #:with-listener
+   #:open-listener-p
+   #:socket-listener-socket
+   #:socket-listener-fd
+   #:socket-listener-host
+   #:socket-listener-port
    #:deadline-stream-buffered-input
    #:deadline-stream-pending-input
    ;; deadlines
@@ -27,13 +38,16 @@
    #:io-write-timeout
    #:io-connect-timeout
    #:io-close-timeout
+   #:io-accept-timeout
    #:io-socket-error
    #:io-socket-error-code
+   #:io-socket-error-cause
    #:extend-deadline
    #:deadline-stream-shutdown
    #:tls-stream
    #:wrap-tls
    #:tls-stream-raw
-   #:tls-stream-ssl-stream))
+   #:tls-stream-ssl-stream
+   #:tls-accept))
 
 (in-package #:io-socket)

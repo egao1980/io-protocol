@@ -44,11 +44,24 @@ progress, and select() + SO_ERROR (%FINISH-CONNECT) decide."
                             ((plusp code) (return code))))
                  finally (return :in-progress))))))
 
+(defun %address-literal (host)
+  "HOST as an octet vector when it is an IPv4 or IPv6 address literal, else NIL.
+Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
+  (cond ((and (vectorp host) (member (length host) '(4 16))) host)
+        ((not (stringp host)) nil)
+        ((string= host "::") (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
+        ((and (find #\: host)
+              (every (lambda (c) (or (digit-char-p c 16) (char= c #\:))) host))
+         (coerce (usocket:ipv6-host-to-vector host) '(vector (unsigned-byte 8))))
+        ((and (= 3 (count #\. host)) (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
+         (coerce (usocket:dotted-quad-to-vector-quad host) '(vector (unsigned-byte 8))))))
+
 #+sbcl
 (defun %resolve (host)
-  (if (and (vectorp host) (member (length host) '(4 16)))
-      (list host)
-      (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host)))))
+  (let ((literal (%address-literal host)))
+    (if literal
+        (list literal)
+        (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host))))))
 
 #+sbcl
 (defun %start-connect (address port nodelay)

@@ -7,7 +7,7 @@
 
 (define-condition io-timeout (io-error stream-error)
   ((operation :initarg :operation :initform nil :reader io-timeout-operation
-              :documentation "What was waited for: :READ, :WRITE, :CONNECT, :CLOSE or :WAIT.")
+              :documentation "What was waited for: :READ, :WRITE, :CONNECT, :ACCEPT, :CLOSE or :WAIT.")
    (seconds :initarg :seconds :initform nil :reader io-timeout-seconds
             :documentation "The window that elapsed without progress: the stream's
 idle timeout, or the seconds given to WITH-IO-DEADLINE."))
@@ -30,9 +30,14 @@ idle timeout, or the seconds given to WITH-IO-DEADLINE."))
 (define-condition io-close-timeout (io-timeout) ()
   (:default-initargs :operation :close))
 
+(define-condition io-accept-timeout (io-timeout) ()
+  (:default-initargs :operation :accept))
+
 (define-condition io-socket-error (io-error stream-error)
   ((code :initarg :code :initform nil :reader io-socket-error-code
-         :documentation "errno, or the WSA error code on Windows."))
+         :documentation "errno, or the WSA error code on Windows.")
+   (cause :initarg :cause :initform nil :reader io-socket-error-cause
+          :documentation "The underlying condition (a usocket one, say), or NIL."))
   (:default-initargs :stream nil)
   (:report (lambda (c s)
              (format s "Socket error~@[ ~a~]~@[: ~a~]"

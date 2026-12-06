@@ -281,3 +281,35 @@ ABORT (the flush would race that thread's writes)."
         (deadline-stream-shutdown raw)
         (close raw :abort (not flushed)))))
   t)
+
+(defun tls-accept (listener &key certificate key password
+                                 (cipher-list cl+ssl:*default-cipher-list*)
+                                 timeout (handshake-timeout 10)
+                                 read-timeout write-timeout (nodelay t))
+  "Take one connection from LISTENER (SOCKET-ACCEPT with TIMEOUT, READ-TIMEOUT,
+WRITE-TIMEOUT, NODELAY) and make the server side of a TLS handshake on it with
+CERTIFICATE, KEY and PASSWORD (cl+ssl's MAKE-SSL-SERVER-STREAM; bind
+CL+SSL:WITH-GLOBAL-CONTEXT around the call for a context of your own).
+→ a TLS-STREAM, or NIL once the listener is closed. HANDSHAKE-TIMEOUT (seconds,
+or NIL for none) and *IO-DEADLINE* bound the handshake: past them IO-TIMEOUT
+(operation :WAIT) with EXTEND-DEADLINE. A failed handshake closes the
+connection and signals; the listener stays open."
+  (check-type handshake-timeout (or null (real 0)))
+  (let ((raw (socket-accept listener :timeout timeout :read-timeout read-timeout
+                                     :write-timeout write-timeout :nodelay nodelay))
+        (ok nil))
+    (when raw
+      (unwind-protect
+           (flet ((handshake ()
+                    (cl+ssl:make-ssl-server-stream (deadline-stream-fd raw)
+                                                   :certificate certificate
+                                                   :key key
+                                                   :password password
+                                                   :cipher-list cipher-list)))
+             (prog1 (wrap-tls (if handshake-timeout
+                                  (with-io-deadline (handshake-timeout) (handshake))
+                                  (handshake))
+                              raw)
+               (setf ok t)))
+        (unless ok
+          (close raw :abort t))))))
