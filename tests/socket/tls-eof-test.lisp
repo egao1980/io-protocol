@@ -18,7 +18,8 @@
 connection: with close_notify when CLEAN, else a TCP FIN with no close_notify
 (a ragged EOF, as Python's ssl socket close()). The FIN is a half close
 (SHUT_WR): a full close with unread session tickets would reset the
-connection. The socket is freed once RELEASE (a semaphore) is signalled."
+connection, on Windows before the server reads the data. The socket is freed
+once RELEASE (a semaphore) is signalled."
   (spawn "tls client"
          (lambda ()
            (let* ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
@@ -31,11 +32,12 @@ connection. The socket is freed once RELEASE (a semaphore) is signalled."
              (write-sequence octets tls)
              (force-output tls)
              (if clean
-                 (close tls)
-                 (progn
-                   (usocket:socket-shutdown (deadline-stream-socket raw) :output)
-                   (bt2:wait-on-semaphore release :timeout 10)
-                   (close tls :abort t)))
+                 ;; close_notify alone; CLOSE would also free the socket
+                 (bt2:with-lock-held ((slot-value tls 'io-socket::lock))
+                   (cl-stack-ssl:ssl-shutdown (slot-value tls 'io-socket::handle)))
+                 (usocket:socket-shutdown (deadline-stream-socket raw) :output))
+             (bt2:wait-on-semaphore release :timeout 10)
+             (close tls :abort t)
              t))))
 
 (defun accept-test-tls (listener &rest keys)
