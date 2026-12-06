@@ -43,6 +43,48 @@
 (defconstant +tls-buffer-size+ 16384
   "One TLS record of plaintext.")
 
+;;; Conditions (io-protocol#27). SSL failures reach the caller as
+;;; IO-SOCKET-ERRORs (so IO-PROTOCOL:IO-ERROR and STREAM-ERROR handlers see
+;;; them) with the SSL condition as IO-SOCKET-ERROR-CAUSE.
+
+(defvar *tls-strict-eof* nil
+  "Default for WRAP-TLS / TLS-ACCEPT's :STRICT-EOF. NIL (default, as Python's
+ssl suppress_ragged_eofs and http-backend-async): a peer that closes without
+close_notify gives end of file. T: TLS-RAGGED-EOF-ERROR.")
+
+(define-condition tls-error (io-socket-error) ()
+  (:report (lambda (c s)
+             (format s "TLS error~@[: ~a~]~@[~%  cause: ~a~]"
+                     (io-error-message c) (io-socket-error-cause c))))
+  (:documentation "A TLS failure on an io-socket/tls stream or in TLS-ACCEPT.
+IO-SOCKET-ERROR-CAUSE: the cl-stack-ssl or cl+ssl condition."))
+
+(define-condition tls-io-error (tls-error cl-stack-ssl:ssl-io-error) ()
+  (:report (lambda (c s)
+             (format s "TLS ~a failed: return ~a, SSL_get_error ~a~@[ (~a)~]~{~%  ~a~}"
+                     (or (cl-stack-ssl:ssl-io-error-operation c) "SSL call")
+                     (cl-stack-ssl:ssl-io-error-ret c)
+                     (cl-stack-ssl:ssl-io-error-code c)
+                     (cl-stack-ssl:ssl-error-name (cl-stack-ssl:ssl-io-error-code c))
+                     (cl-stack-ssl:ssl-io-error-queue c))))
+  (:documentation "SSL_read / SSL_write failed on a TLS-STREAM. Also a
+CL-STACK-SSL:SSL-IO-ERROR (what 0.6.0 signalled), with its slots; the CAUSE is
+that SSL-IO-ERROR."))
+
+(define-condition tls-ragged-eof-error (tls-io-error) ()
+  (:report (lambda (c s)
+             (format s "TLS peer closed the connection without close_notify~@[ (~a)~]"
+                     (stream-error-stream c))))
+  (:documentation "The peer closed the TCP connection without a TLS
+close_notify (a ragged EOF), on a stream made with :STRICT-EOF T. Anyone on the
+path can cut a connection this way; only close_notify proves the peer ended it.
+Restart CONTINUE: read end of file, now and from then on."))
+
+(define-condition tls-handshake-error (tls-error) ()
+  (:documentation "TLS-ACCEPT's handshake failed (a client that does not speak
+TLS, trusts another CA, offers no common cipher, ...). The connection is
+closed; the listener stays open. CAUSE: the cl+ssl condition."))
+
 (defclass tls-stream (trivial-gray-streams:fundamental-binary-input-stream
                       trivial-gray-streams:fundamental-binary-output-stream)
   ((raw :initarg :raw :reader tls-stream-raw
@@ -61,6 +103,12 @@ changed under LOCK.")
    (obuf :initform (make-array +tls-buffer-size+ :element-type '(unsigned-byte 8))
          :type octets)
    (opos :initform 0 :type fixnum)
+   (strict-eof :initarg :strict-eof :initform nil)
+   (failure :initform nil
+            :documentation "NIL; :EOF once a ragged end was read as end of file;
+else the TLS-IO-ERROR the SSL object failed with (it is not used again).")
+   (ragged :initform nil :reader tls-stream-ragged-eof-p
+           :documentation "True once the peer closed without close_notify.")
    (closed :initform nil))
   (:documentation "A binary TLS stream over a DEADLINE-STREAM that one reader
 thread and one writer thread may use at the same time. Made by WRAP-TLS."))
@@ -73,12 +121,15 @@ thread and one writer thread may use at the same time. Made by WRAP-TLS."))
 (defmethod stream-element-type ((s tls-stream))
   '(unsigned-byte 8))
 
-(defun wrap-tls (ssl-stream raw)
+(defun wrap-tls (ssl-stream raw &key (strict-eof *tls-strict-eof*))
   "Wrap SSL-STREAM, a cl+ssl stream just made over (DEADLINE-STREAM-FD RAW)
 with CL+SSL:MAKE-SSL-CLIENT-STREAM or MAKE-SSL-SERVER-STREAM (bound the
 handshake with WITH-IO-DEADLINE), in a TLS-STREAM. From then on use only the
 TLS-STREAM: it owns SSL-STREAM and RAW, and CLOSE closes both. RAW's read and
-write timeouts and *IO-DEADLINE* bound its waits."
+write timeouts and *IO-DEADLINE* bound its waits.
+A peer that closes without close_notify reads as end of file
+(TLS-STREAM-RAGGED-EOF-P is then true), or signals TLS-RAGGED-EOF-ERROR when
+STRICT-EOF. Other SSL failures signal TLS-IO-ERROR."
   (check-type raw deadline-stream)
   (let ((handle (cl-stack-ssl:ssl-stream-handle ssl-stream)))
     (unless handle
@@ -87,29 +138,70 @@ write timeouts and *IO-DEADLINE* bound its waits."
     ;; retried after WANT_WRITE may come from a re-pinned buffer.
     (cl-stack-ssl:ssl-set-mode handle (logior cl-stack-ssl:+ssl-mode-enable-partial-write+
                                               cl-stack-ssl:+ssl-mode-accept-moving-write-buffer+))
-    (make-instance 'tls-stream :raw raw :ssl ssl-stream :handle handle)))
+    (make-instance 'tls-stream :raw raw :ssl ssl-stream :handle handle
+                               :strict-eof strict-eof)))
 
 (defun %tls-step (s fn buf start end)
   "One SSL call FN (CL-STACK-SSL:SSL-READ or SSL-WRITE) on BUF[START,END) under
-the lock. → a positive count, 0 at a TLS end of file, :CLOSED, :WANT-READ or
-:WANT-WRITE. Other failures signal CL-STACK-SSL:SSL-IO-ERROR."
+the lock. → a positive count, 0 at a TLS end of file, :CLOSED, :WANT-READ,
+:WANT-WRITE, or a TLS-IO-ERROR to signal (outside the lock). A failure is kept:
+the SSL object is not called again."
   (declare (type octets buf) (type fixnum start end))
   (bt2:with-lock-held ((slot-value s 'lock))
-    (let ((handle (slot-value s 'handle)))
-      (if (null handle)
-          :closed
-          (let ((ret (funcall fn handle buf :start start :end end)))
-            (if (plusp ret)
-                ret
-                (let ((err (cl-stack-ssl:ssl-get-error handle ret)))
-                  (cond ((= err cl-stack-ssl:+ssl-error-want-read+) :want-read)
-                        ((= err cl-stack-ssl:+ssl-error-want-write+) :want-write)
-                        ((= err cl-stack-ssl:+ssl-error-zero-return+) 0)
-                        (t (cl-stack-ssl:signal-ssl-io-error
-                            handle ret :code err
-                                       :operation (if (eq fn #'cl-stack-ssl:ssl-read)
-                                                      "SSL_read"
-                                                      "SSL_write")))))))))))
+    (let ((handle (slot-value s 'handle))
+          (failure (slot-value s 'failure))
+          (reading (eq fn #'cl-stack-ssl:ssl-read)))
+      (cond
+        ((null handle) :closed)
+        ((eq failure :eof) (if reading 0 (%tls-write-after-eof s)))
+        (failure failure)
+        (t
+         (let ((ret (funcall fn handle buf :start start :end end)))
+           (if (plusp ret)
+               ret
+               (let ((err (cl-stack-ssl:ssl-get-error handle ret)))
+                 (cond ((= err cl-stack-ssl:+ssl-error-want-read+) :want-read)
+                       ((= err cl-stack-ssl:+ssl-error-want-write+) :want-write)
+                       ((= err cl-stack-ssl:+ssl-error-zero-return+) 0)
+                       (t (%tls-failed s ret err reading)))))))))))
+
+(defun %tls-failed (s ret err reading)
+  "Under the lock: SSL_read / SSL_write returned RET with SSL_get_error ERR.
+Keep the failure → 0 (a ragged end read as end of file) or the TLS-IO-ERROR."
+  (let* ((operation (if reading "SSL_read" "SSL_write"))
+         (queue (cl-stack-ssl:ssl-error-queue))
+         (cause (make-condition 'cl-stack-ssl:ssl-io-error
+                                :operation operation :ret ret :code err :queue queue))
+         ;; The transport ended without close_notify: SSL_read returns 0 with
+         ;; SSL_ERROR_SSL (OpenSSL 3+, "unexpected eof while reading") or
+         ;; SSL_ERROR_SYSCALL (1.1.1). Protocol failures return -1.
+         (ragged (and reading (zerop ret)
+                      (or (= err cl-stack-ssl:+ssl-error-ssl+)
+                          (= err cl-stack-ssl:+ssl-error-syscall+)))))
+    (when ragged
+      (setf (slot-value s 'ragged) t))
+    (if (and ragged (not (slot-value s 'strict-eof)))
+        (progn (setf (slot-value s 'failure) :eof) 0)
+        (setf (slot-value s 'failure)
+              (make-condition (if ragged 'tls-ragged-eof-error 'tls-io-error)
+                              :stream s :cause cause
+                              :operation operation :ret ret :code err :queue queue)))))
+
+(defun %tls-write-after-eof (s)
+  (make-condition 'tls-error :stream s
+                             :message "the peer closed the TLS connection"))
+
+(defun %tls-signal-failure (s condition)
+  "Signal CONDITION, a kept failure of S. A TLS-RAGGED-EOF-ERROR has restart
+CONTINUE: → 0 (end of file, from then on)."
+  (if (typep condition 'tls-ragged-eof-error)
+      (restart-case (error condition)
+        (continue ()
+          :report "Read end of file."
+          (bt2:with-lock-held ((slot-value s 'lock))
+            (setf (slot-value s 'failure) :eof))
+          0))
+      (error condition)))
 
 (defun %tls-transfer (s fn buf start end class timeout)
   "Run FN until it moves at least one octet. Waits for the descriptor outside
@@ -137,6 +229,8 @@ for reads, once the raw stream is shut down or this one closed."
         (loop
           (when (slot-value raw 'shut) (stopped))
           (let ((r (%tls-step s fn buf start end)))
+            (when (typep r 'condition)
+              (setf r (%tls-signal-failure s r)))
             (case r
               (:closed (stopped))
               ((:want-read :want-write)
@@ -272,7 +366,9 @@ ABORT (the flush would race that thread's writes)."
         (bt2:with-lock-held ((slot-value s 'lock))
           (let ((handle (slot-value s 'handle)))
             (when handle
-              (when flushed
+              ;; no close_notify after a fatal error (OpenSSL: SSL_shutdown
+              ;; must not follow SSL_ERROR_SSL / SSL_ERROR_SYSCALL)
+              (when (and flushed (null (slot-value s 'failure)))
                 (ignore-errors (cl-stack-ssl:ssl-shutdown handle)))
               (setf (slot-value s 'handle) nil
                     (cl-stack-ssl:ssl-stream-handle (slot-value s 'ssl)) nil)
@@ -285,7 +381,8 @@ ABORT (the flush would race that thread's writes)."
 (defun tls-accept (listener &key certificate key password
                                  (cipher-list cl+ssl:*default-cipher-list*)
                                  timeout (handshake-timeout 10)
-                                 read-timeout write-timeout (nodelay t))
+                                 read-timeout write-timeout (nodelay t)
+                                 (strict-eof *tls-strict-eof*))
   "Take one connection from LISTENER (SOCKET-ACCEPT with TIMEOUT, READ-TIMEOUT,
 WRITE-TIMEOUT, NODELAY) and make the server side of a TLS handshake on it with
 CERTIFICATE, KEY and PASSWORD (cl+ssl's MAKE-SSL-SERVER-STREAM; bind
@@ -293,7 +390,8 @@ CL+SSL:WITH-GLOBAL-CONTEXT around the call for a context of your own).
 → a TLS-STREAM, or NIL once the listener is closed. HANDSHAKE-TIMEOUT (seconds,
 or NIL for none) and *IO-DEADLINE* bound the handshake: past them IO-TIMEOUT
 (operation :WAIT) with EXTEND-DEADLINE. A failed handshake closes the
-connection and signals; the listener stays open."
+connection and signals TLS-HANDSHAKE-ERROR (an IO-SOCKET-ERROR, the cl+ssl
+condition as its cause); the listener stays open. STRICT-EOF: as WRAP-TLS."
   (check-type handshake-timeout (or null (real 0)))
   (let ((raw (socket-accept listener :timeout timeout :read-timeout read-timeout
                                      :write-timeout write-timeout :nodelay nodelay))
@@ -301,15 +399,22 @@ connection and signals; the listener stays open."
     (when raw
       (unwind-protect
            (flet ((handshake ()
-                    (cl+ssl:make-ssl-server-stream (deadline-stream-fd raw)
-                                                   :certificate certificate
-                                                   :key key
-                                                   :password password
-                                                   :cipher-list cipher-list)))
+                    (handler-bind ((error
+                                     (lambda (e)
+                                       ;; io-socket's own (timeouts) pass as they are
+                                       (unless (typep e 'io-error)
+                                         (error 'tls-handshake-error
+                                                :stream raw :cause e
+                                                :message "TLS handshake failed")))))
+                      (cl+ssl:make-ssl-server-stream (deadline-stream-fd raw)
+                                                     :certificate certificate
+                                                     :key key
+                                                     :password password
+                                                     :cipher-list cipher-list))))
              (prog1 (wrap-tls (if handshake-timeout
                                   (with-io-deadline (handshake-timeout) (handshake))
                                   (handshake))
-                              raw)
+                              raw :strict-eof strict-eof)
                (setf ok t)))
         (unless ok
           (close raw :abort t))))))

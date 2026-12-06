@@ -49,6 +49,12 @@
    #:tls-stream-raw
    #:tls-stream-ssl-stream
    #:tls-accept
+   #:tls-stream-ragged-eof-p
+   #:*tls-strict-eof*
+   #:tls-error
+   #:tls-io-error
+   #:tls-ragged-eof-error
+   #:tls-handshake-error
    ;; UDP
    #:udp-socket
    #:udp-open
