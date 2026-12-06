@@ -23,18 +23,25 @@
      (unwind-protect (progn ,@body)
        (close ,var :abort t))))
 
-(defun round-trip (host)
-  "Listen on HOST, connect, accept, one octet each way. → T or a string."
+(defun round-trip (host family)
+  "Listen on HOST, connect, accept, one octet each way. FAMILY: the address
+length, 4 or 16."
   (with-test-listener (l host)
     (let ((port (socket-listener-port l)))
       (ok (plusp port) (format nil "ephemeral port ~a" port))
-      (let ((client (spawn "listen-test client"
-                           (lambda ()
-                             (with-stream* (c host port :read-timeout 5)
-                               (write-byte 7 c)
-                               (force-output c)
-                               (read-byte c))))))
-        (let ((s (socket-accept l :timeout 5 :read-timeout 5 :write-timeout 5)))
+      (ok (= family (length (socket-listener-host l)))
+          (format nil "bound to ~a" (socket-listener-host l)))
+      (let* ((client (spawn "listen-test client"
+                            (lambda ()
+                              (with-stream* (c host port :read-timeout 5)
+                                (write-byte 7 c)
+                                (force-output c)
+                                (read-byte c)))))
+             (s (handler-case (socket-accept l :timeout 5 :read-timeout 5 :write-timeout 5)
+                  (io-timeout (e)
+                    (fail (format nil "~a; client: ~a" e (join-within client 1)))
+                    (return-from round-trip)))))
+        (progn
           (ok (typep s 'deadline-stream))
           (unwind-protect
                (progn
@@ -45,11 +52,11 @@
             (close s :abort t)))))))
 
 (deftest listen-accept-round-trip-ipv4
-  (round-trip "127.0.0.1"))
+  (round-trip "127.0.0.1" 4))
 
 (deftest listen-accept-round-trip-ipv6
   (if (ipv6-loopback-p)
-      (round-trip "::1")
+      (round-trip "::1" 16)
       (skip "no IPv6 loopback on this host")))
 
 (deftest accept-times-out

@@ -53,27 +53,49 @@ takes connections from it; CLOSE-LISTENER closes it from any thread."))
   "Listen for TCP connections on HOST:PORT. → a SOCKET-LISTENER. HOST is an
 address or name (\"127.0.0.1\", \"::1\", \"0.0.0.0\", \"localhost\"); PORT 0
 picks a free port (SOCKET-LISTENER-PORT). REUSE-ADDRESS sets SO_REUSEADDR.
-A failure (port in use, unknown host) signals IO-SOCKET-ERROR, with the usocket
-condition as IO-SOCKET-ERROR-CAUSE."
+A failure (port in use, unknown host) signals IO-SOCKET-ERROR, with the underlying
+condition as IO-SOCKET-ERROR-CAUSE. On Windows REUSE-ADDRESS is ignored:
+SO_REUSEADDR there lets another socket take a bound port."
+  (declare (ignorable reuse-address))
   (check-type port (integer 0 65535))
   (check-type backlog (integer 1))
-  (let ((usock (handler-case
-                   (usocket:socket-listen host port :backlog backlog
-                                                    :reuse-address reuse-address
-                                                    :element-type '(unsigned-byte 8))
-                 ((or usocket:socket-error usocket:ns-error) (e)
-                   (error 'io-socket-error
-                          :cause e
-                          :message (format nil "listen on ~a:~a failed: ~a" host port e))))))
+  (flet ((fail (e &optional code)
+           (error 'io-socket-error
+                  :code code :cause e
+                  :message (format nil "listen on ~a:~a failed: ~a" host port e))))
     #+sbcl
-    (let ((impl (usocket:socket usock)))
-      (setf (sb-bsd-sockets:non-blocking-mode impl) t)
-      (make-instance 'socket-listener
-                     :socket usock
-                     :fd (sb-bsd-sockets:socket-file-descriptor impl)
-                     :wake (%make-wake)))
+    (let* ((address (first (handler-case (%resolve host)
+                             ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))
+           (sock (make-instance (if (= 16 (length address))
+                                    'sb-bsd-sockets:inet6-socket
+                                    'sb-bsd-sockets:inet-socket)
+                                :type :stream :protocol :tcp))
+           (ok nil))
+      (unwind-protect
+           (handler-case
+               (progn
+                 #-win32
+                 (setf (sb-bsd-sockets:sockopt-reuse-address sock) reuse-address)
+                 (sb-bsd-sockets:socket-bind sock address port)
+                 (sb-bsd-sockets:socket-listen sock backlog)
+                 (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+                 (prog1 (make-instance 'socket-listener
+                                       :socket (usocket::make-stream-server-socket
+                                                sock :element-type '(unsigned-byte 8))
+                                       :fd (sb-bsd-sockets:socket-file-descriptor sock)
+                                       :wake (%make-wake))
+                   (setf ok t)))
+             (sb-bsd-sockets:socket-error (e)
+               (fail e (sb-bsd-sockets::socket-error-errno e))))
+        (unless ok
+          (sb-bsd-sockets:socket-close sock))))
     #-sbcl
-    (make-instance 'socket-listener :socket usock)))
+    (make-instance 'socket-listener
+                   :socket (handler-case
+                               (usocket:socket-listen host port :backlog backlog
+                                                                :reuse-address reuse-address
+                                                                :element-type '(unsigned-byte 8))
+                             ((or usocket:socket-error usocket:ns-error) (e) (fail e))))))
 
 ;;; --- one accept attempt -----------------------------------------------------------
 
@@ -204,6 +226,7 @@ Connections already accepted stay open. Idempotent. → T."
   (unless (slot-value listener 'closed)
     (setf (slot-value listener 'closed) t)
     (let ((poke nil))
+      (declare (ignorable poke))
       (unwind-protect
            (progn
              #+sbcl
