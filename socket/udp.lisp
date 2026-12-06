@@ -65,6 +65,45 @@ ICMP port unreachable; it says nothing about later datagrams."
   (or (zerop errno) (%retry-wsa-p errno)
       (and (not connected) (= errno 10054))))
 
+;;; recvfrom() through sb-alien: SB-BSD-SOCKETS:SOCKET-RECEIVE on Windows
+;;; returned a datagram from a socket with nothing pending (no
+;;; WSAEWOULDBLOCK seen), and it copies octet by octet through a fresh alien
+;;; buffer on every call.
+
+#+(and sbcl (not win32))
+(sb-alien:define-alien-routine ("recvfrom" %unix-recvfrom) sb-alien:long
+  (fd sb-alien:int) (buf sb-sys:system-area-pointer) (len sb-alien:unsigned-long)
+  (flags sb-alien:int) (addr sb-sys:system-area-pointer) (addrlen sb-sys:system-area-pointer))
+
+#+(and sbcl win32)
+(sb-alien:define-alien-routine ("recvfrom" %ws-recvfrom) sb-alien:int
+  (s (sb-alien:unsigned 64)) (buf sb-sys:system-area-pointer) (len sb-alien:int)
+  (flags sb-alien:int) (addr sb-sys:system-area-pointer) (addrlen sb-sys:system-area-pointer))
+
+#+sbcl
+(defun %sys-recvfrom (fd buf v6 connected)
+  "One non-blocking recvfrom() into BUF. → (values count host port), or NIL
+when nothing is pending. Port at offset 2 of the sockaddr (network order), the
+IPv4 address at 4, the IPv6 address at 8, on every OS."
+  (declare (type octets buf))
+  (let ((addr (make-array 128 :element-type '(unsigned-byte 8) :initial-element 0))
+        (addrlen (make-array 1 :element-type '(unsigned-byte 32) :initial-element 128)))
+    (multiple-value-bind (n code)
+        (sb-sys:with-pinned-objects (buf addr addrlen)
+          #-win32
+          (let ((n (%unix-recvfrom fd (sb-sys:vector-sap buf) (length buf) 0
+                                   (sb-sys:vector-sap addr) (sb-sys:vector-sap addrlen))))
+            (values n (if (minusp n) (sb-alien:get-errno) 0)))
+          #+win32
+          (%ws-call (%ws-recvfrom fd (sb-sys:vector-sap buf) (length buf) 0
+                                  (sb-sys:vector-sap addr) (sb-sys:vector-sap addrlen))))
+      (cond ((not (minusp n))
+             (values n
+                     (if v6 (subseq addr 8 24) (subseq addr 4 8))
+                     (+ (* 256 (aref addr 2)) (aref addr 3))))
+            ((%udp-retry-errno-p code connected) nil)
+            (t (%socket-error :recvfrom code))))))
+
 #+sbcl
 (defun %udp-address (s host)
   "HOST resolved to an address of S's family (an IPv4 socket cannot send to IPv6)."
@@ -233,23 +272,22 @@ thread while this one waits). The read timeout and *IO-DEADLINE* bound the wait
     #-sbcl (progn start end (%unsupported-udp))
     #+sbcl
     (let* ((rbuf (slot-value socket 'rbuf))
-           (connected (slot-value socket 'connected))
+           (connected (slot-value socket (quote connected)))
+           (v6 (%v6-socket-p socket))
            (timeout (udp-socket-read-timeout socket))
            (idle-end (%idle-end timeout)))
       (loop
         (when (slot-value socket 'closed)
           (return nil))
-        (multiple-value-bind (got size host port)
-            (handler-case (sb-bsd-sockets:socket-receive (udp-socket-socket socket)
-                                                         rbuf +udp-buffer-size+)
-              (sb-bsd-sockets:socket-error (e)
-                (let ((errno (%udp-errno e)))
-                  (cond ((slot-value socket 'closed) nil)
-                        ((%udp-retry-errno-p errno connected) nil)
-                        (t (error 'io-socket-error
-                                  :code errno :cause e
-                                  :message (format nil "UDP receive failed: ~a" e)))))))
-          (when got
+        (multiple-value-bind (size host port)
+            (handler-bind ((io-socket-error
+                             (lambda (e)
+                               (declare (ignore e))
+                               ;; a failure caused by our own close
+                               (when (slot-value socket 'closed)
+                                 (return-from udp-receive nil)))))
+              (%sys-recvfrom (udp-socket-fd socket) rbuf v6 connected))
+          (when size
             (when (slot-value socket 'closed)
               (return nil))
             (let ((count (min size (- end start))))
