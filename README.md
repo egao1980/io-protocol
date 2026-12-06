@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.6.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.7.0`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -170,8 +170,24 @@ Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descri
 | `wrap-tls ssl-stream raw` | → `tls-stream`, a binary Gray stream. SSL-STREAM is a cl+ssl client or server stream just made over `(deadline-stream-fd raw)`; use only the `tls-stream` afterwards. |
 | `tls-stream-raw` / `tls-stream-ssl-stream` | The `deadline-stream` and the wrapped cl+ssl stream. |
 | `close tls &key abort` | Flush (unless ABORT), one `close_notify` without waiting for the peer's, free the `SSL*`, close RAW. A waiting reader reads end of file. |
+| `wrap-tls … &key strict-eof`, `tls-accept … &key strict-eof` | *(0.7.0)* How a peer that closes without `close_notify` (a ragged EOF) reads: NIL (default, `*tls-strict-eof*`) end of file; T `tls-ragged-eof-error`. |
+| `tls-stream-ragged-eof-p tls` | *(0.7.0)* True once the peer closed without `close_notify`. |
 
 At most one reader thread and one writer thread at a time. The handshake itself is cl+ssl's (single thread, bounded by `with-io-deadline` on Unix). The SSL calls after it go through cl-stack-ssl's SSL I/O surface (3.5.9.5+), with no cl+ssl internals; an SSL failure other than end of file signals `cl-stack-ssl:ssl-io-error`.
+
+**TLS conditions** *(0.7.0, io-protocol#27).* Every TLS failure is an `io-socket-error` (so an `io-protocol:io-error` and a `stream-error`) with the SSL condition as `io-socket-error-cause`:
+
+- `tls-error`: the root.
+- `tls-io-error`: `SSL_read` / `SSL_write` failed (a reset, a bad record). Also a `cl-stack-ssl:ssl-io-error` with its slots, so 0.6.0 handlers still match.
+- `tls-ragged-eof-error` (a `tls-io-error`): the peer closed the TCP connection without `close_notify`. Many clients close this way (Python's `ssl`, curl on abort, browsers). By default this reads as end of file, as Python's `ssl` (`suppress_ragged_eofs=True`) and `http-backend-async` do; `tls-stream-ragged-eof-p` tells it apart from a clean close. With `:strict-eof t` (or `*tls-strict-eof*` true) it signals, with restart `continue`: read end of file.
+- `tls-handshake-error`: `tls-accept`'s handshake failed (a client that does not speak TLS, trusts another CA, …). The connection is closed, the listener stays open. Timeouts stay `io-timeout`s.
+
+```lisp
+(let ((tls (stack-io-socket:tls-accept l :certificate crt :key key :strict-eof t)))
+  (handler-bind ((stack-io-socket:tls-ragged-eof-error
+                   (lambda (c) (log-cut-short c) (continue c))))
+    (loop for b = (read-byte tls nil) while b collect b)))
+```
 
 ### Mechanism per platform
 
