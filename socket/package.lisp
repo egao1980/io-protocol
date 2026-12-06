@@ -48,6 +48,26 @@
    #:wrap-tls
    #:tls-stream-raw
    #:tls-stream-ssl-stream
-   #:tls-accept))
+   #:tls-accept
+   ;; UDP
+   #:udp-socket
+   #:udp-open
+   #:udp-connect
+   #:udp-send
+   #:udp-receive
+   #:udp-close
+   #:with-udp-socket
+   #:udp-socket-open-p
+   #:udp-socket-connected-p
+   #:udp-socket-socket
+   #:udp-socket-fd
+   #:udp-socket-local-host
+   #:udp-socket-local-port
+   #:udp-socket-read-timeout
+   #:udp-socket-write-timeout
+   #:udp-broadcast
+   #:udp-join-group
+   #:udp-leave-group
+   #:udp-set-multicast))
 
 (in-package #:io-socket)

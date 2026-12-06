@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.5.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.6.0`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -82,6 +82,30 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 | `tls-accept listener &key certificate key password cipher-list timeout (handshake-timeout 10) read-timeout write-timeout nodelay` | In `io-socket/tls` (SBCL): accept, then the server TLS handshake bounded by HANDSHAKE-TIMEOUT and `*io-deadline*` → a `tls-stream`, or NIL once closed. A failed handshake closes that connection and signals; the listener stays open. |
 
 **Waking a waiting accept.** On Linux a `close()` of a listening descriptor does not wake a thread waiting in `poll()` or `accept()` on it. `close-listener` marks the listener closed, then wakes the waiters before it frees the descriptor: `shutdown(2)` (wakes `poll()` on Linux), one non-blocking connect to the listener itself (macOS, BSD), and on Windows a datagram to the listener's loopback wake socket. Waits also run in slices of at most 0.5 s as a fallback.
+
+### UDP *(0.6.0, SBCL)*
+
+```lisp
+(stack-io-socket:with-udp-socket (u :host "127.0.0.1" :read-timeout 2)
+  (stack-io-socket:udp-send u #(1 2 3) :host "127.0.0.1" :port 5353)
+  (let ((buf (make-array 1500 :element-type '(unsigned-byte 8))))
+    (multiple-value-bind (count host port size) (stack-io-socket:udp-receive u buf)
+      ...)))                     ; SIZE > COUNT: the datagram did not fit in BUF
+```
+
+| API | |
+|-----|--|
+| `udp-open &key host (port 0) connect-host connect-port family reuse-address broadcast read-timeout write-timeout` | → `udp-socket` bound to HOST:PORT (default: the wildcard of FAMILY, `:ipv4` or `:ipv6`). With CONNECT-HOST / CONNECT-PORT it is connected. |
+| `udp-send socket buffer &key host port start end` | One datagram to HOST:PORT, or to the connected peer. → octets sent. A datagram too large for the path signals `io-socket-error` (EMSGSIZE). |
+| `udp-receive socket buffer &key start end` | One datagram → `(values count host port size)`, or NIL once the socket is closed. The read timeout and `*io-deadline*` bound the wait: `io-read-timeout` with `extend-deadline`. |
+| `udp-connect socket host port` | Connected UDP: sends need no address, only that peer's datagrams arrive. |
+| `udp-close socket` | From any thread; a waiting `udp-receive` returns NIL. Idempotent. `with-udp-socket` closes for you. |
+| `udp-broadcast` (`setf`-able) | SO_BROADCAST. |
+| `udp-join-group socket group &key interface` / `udp-leave-group` | Multicast membership. IPv4: INTERFACE is a local address; IPv6: an interface index (1 is loopback on Linux, macOS and Windows). |
+| `udp-set-multicast socket &key loop ttl interface` | Outgoing multicast: deliver to local members, hop limit, outgoing interface. |
+| `udp-socket-local-host` / `-local-port` / `-fd` / `-socket`, `udp-socket-read-timeout` / `-write-timeout` (`setf`-able), `udp-socket-open-p`, `udp-socket-connected-p` | |
+
+Every receive goes into the socket's own 64 KiB buffer first, so the full size of a datagram is known on every OS. On macOS the kernel's default largest datagram is 9216 octets (`net.inet.udp.maxdgram`).
 
 **Idle windows.** `read-timeout` and `write-timeout` measure time *without progress*: every octet received or sent restarts the window. A peer that drips one byte per 100 ms never trips a 0.5 s read timeout; `with-io-deadline` bounds the total.
 
@@ -168,6 +192,7 @@ At most one reader thread and one writer thread at a time. The handshake itself 
 - After `close` from another thread the descriptor is freed; a waiter woken by it returns end of file even if its next system call fails on the closed descriptor. Prefer `deadline-stream-shutdown` from the other thread and `close` from the owner.
 - Windows: if the per-stream wake socket cannot be created, a shutdown wakes a waiter at the next 1 s `select()` slice.
 - `io-socket/tls` is SBCL only, and not tested on Windows (cl+ssl's own handshake waits use `wait-until-fd-usable`).
+- UDP is SBCL only; elsewhere `udp-open` signals `io-protocol:io-unimplemented`. A receive on a connected UDP socket outside Linux may take up to 0.5 s to notice `udp-close`.
 - Per-call overhead: a byte-at-a-time `read-byte` goes through Gray-stream dispatch (about 3.5× usocket's fd-stream per call on SBCL), which disappears behind syscalls in request/response traffic (1.08×) and is absent from `read-sequence` (bulk ≤ 1×). Run `cl-repo test --system io-socket/bench` for numbers.
 
 ## License
