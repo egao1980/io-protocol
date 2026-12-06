@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.4.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.5.0`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -62,13 +62,34 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 | `deadline-stream-shutdown stream` | From any thread: `shutdown(2)` both ways and wake every waiter. A read in progress or later returns end of file once buffered octets are used up, `wait-readable` returns T, a write signals `io-socket-error`. The owner still calls `close`. Idempotent. |
 | `*io-deadline*`, `with-io-deadline (seconds)`, `call-with-io-deadline`, `io-deadline-remaining` | Absolute deadline (internal real time). Nested deadlines keep the earliest. On SBCL it also binds `sb-sys:with-deadline`. |
 
+### Listening *(0.5.0)*
+
+```lisp
+(stack-io-socket:with-listener (l "127.0.0.1" 0)          ; 0: the OS picks a port
+  (format t "port ~a~%" (stack-io-socket:socket-listener-port l))
+  (loop for s = (stack-io-socket:socket-accept l :read-timeout 30 :write-timeout 10)
+        while s                                            ; NIL once the listener is closed
+        do (serve s)))                                     ; S is a deadline-stream
+```
+
+| API | |
+|-----|--|
+| `socket-listen host port &key (backlog 128) (reuse-address t)` | → `socket-listener`. HOST is an IPv4 or IPv6 address or a name. A failure signals `io-socket-error` (`io-socket-error-cause` holds the usocket condition). |
+| `socket-accept listener &key timeout read-timeout write-timeout (nodelay t)` | → a `deadline-stream`, or NIL once the listener is closed. TIMEOUT and `*io-deadline*` bound the wait: `io-accept-timeout` (operation `:accept`) with `extend-deadline`. |
+| `close-listener listener` | From any thread. Every waiting `socket-accept` returns NIL within milliseconds; later ones return NIL at once. Accepted streams stay open. Idempotent. |
+| `with-listener (var host port &rest keys) &body` | `socket-listen`, then `close-listener` on exit. |
+| `socket-listener-port` / `-host` / `-socket` / `-fd`, `open-listener-p` | Local port and address, the usocket, the descriptor (SBCL). |
+| `tls-accept listener &key certificate key password cipher-list timeout (handshake-timeout 10) read-timeout write-timeout nodelay` | In `io-socket/tls` (SBCL): accept, then the server TLS handshake bounded by HANDSHAKE-TIMEOUT and `*io-deadline*` → a `tls-stream`, or NIL once closed. A failed handshake closes that connection and signals; the listener stays open. |
+
+**Waking a waiting accept.** On Linux a `close()` of a listening descriptor does not wake a thread waiting in `poll()` or `accept()` on it. `close-listener` marks the listener closed, then wakes the waiters before it frees the descriptor: `shutdown(2)` (wakes `poll()` on Linux), one non-blocking connect to the listener itself (macOS, BSD), and on Windows a datagram to the listener's loopback wake socket. Waits also run in slices of at most 0.5 s as a fallback.
+
 **Idle windows.** `read-timeout` and `write-timeout` measure time *without progress*: every octet received or sent restarts the window. A peer that drips one byte per 100 ms never trips a 0.5 s read timeout; `with-io-deadline` bounds the total.
 
 **Conditions** (all exported):
 
-- `io-timeout` is an `io-protocol:io-error` and a `stream-error`. Readers: `io-timeout-operation` (`:read`, `:write`, `:connect`, `:close` or `:wait`) and `io-timeout-seconds` (the idle window, or the seconds given to `with-io-deadline`). The stream is NIL for connect timeouts and for foreign waits.
-- Subclasses: `io-read-timeout`, `io-write-timeout`, `io-connect-timeout`, `io-close-timeout`.
-- `io-socket-error` (`io-error`, `stream-error`; `io-socket-error-code` is errno or the WSA code) covers a reset, a refused connect and other socket failures.
+- `io-timeout` is an `io-protocol:io-error` and a `stream-error`. Readers: `io-timeout-operation` (`:read`, `:write`, `:connect`, `:accept`, `:close` or `:wait`) and `io-timeout-seconds` (the idle window, or the seconds given to `with-io-deadline`). The stream is NIL for connect and accept timeouts and for foreign waits.
+- Subclasses: `io-read-timeout`, `io-write-timeout`, `io-connect-timeout`, `io-close-timeout`, `io-accept-timeout` (0.5.0).
+- `io-socket-error` (`io-error`, `stream-error`; `io-socket-error-code` is errno or the WSA code, `io-socket-error-cause` the wrapped condition or NIL) covers a reset, a refused connect and other socket failures.
 - Restart **`extend-deadline (seconds)`**: keep waiting SECONDS more. For an idle timeout the window restarts; for the absolute deadline `*io-deadline*` moves. The function `(extend-deadline seconds &optional condition)` invokes it, like `cl:continue`.
 
 ```lisp
