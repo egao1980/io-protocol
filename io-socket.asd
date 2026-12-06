@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
@@ -12,7 +12,8 @@
                (:file "platform")
                (:file "stream")
                (:file "connect")
-               (:file "listen"))
+               (:file "listen")
+               (:file "udp"))
   :in-order-to ((test-op (test-op "io-socket/tests"))))
 
 (defsystem "io-socket/tls"
@@ -32,7 +33,8 @@
                (:file "tls-stress-test")
                (:file "connect-stress-test")
                (:file "deadline-test")
-               (:file "listen-test"))
+               (:file "listen-test")
+               (:file "udp-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
