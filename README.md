@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.9.1`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.10.0`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -83,7 +83,7 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 
 **Waking a waiting accept.** On Linux a `close()` of a listening descriptor does not wake a thread waiting in `poll()` or `accept()` on it. `close-listener` marks the listener closed, then wakes the waiters before it frees the descriptor: `shutdown(2)` (wakes `poll()` on Linux), one non-blocking connect to the listener itself (macOS, BSD), and on Windows a datagram to the listener's loopback wake socket. Waits also run in slices of at most 0.5 s as a fallback.
 
-### UDP *(0.6.0; CCL, ECL, ABCL since 0.9.0)*
+### UDP *(0.6.0; CCL, ECL, ABCL since 0.9.0; their multicast since 0.10.0)*
 
 ```lisp
 (stack-io-socket:with-udp-socket (u :host "127.0.0.1" :read-timeout 2)
@@ -224,9 +224,9 @@ Per Lisp:
 | | UDP | Unix sockets | `socket-peer-credentials` | Named pipes | Multicast |
 |--|--|--|--|--|--|
 | SBCL | yes | yes (+ abstract on Linux, Windows AF_UNIX) | `:pid :uid :gid` (per OS, above) | Windows | yes |
-| CCL | yes | yes | Linux `SO_PEERCRED`, macOS `getpeereid` + `LOCAL_PEERPID`: `:pid :uid :gid` | no | `io-unimplemented` |
-| ECL | yes, IPv4 only (sb-bsd-sockets datagram socket) | yes | Linux `SO_PEERCRED` `:pid :uid :gid`; BSD/macOS `getpeereid` `:uid :gid` | no | `io-unimplemented` |
-| ABCL | yes | yes (Java 16+) | `(:user name :group name)`: Java's `SO_PEERCRED` gives names, not numbers | no | `io-unimplemented` |
+| CCL | yes | yes | Linux `SO_PEERCRED`, macOS `getpeereid` + `LOCAL_PEERPID`: `:pid :uid :gid` | no | yes *(0.10.0)*: `setsockopt` through `external-call` |
+| ECL | yes, IPv4 only (sb-bsd-sockets datagram socket) | yes | Linux `SO_PEERCRED` `:pid :uid :gid`; BSD/macOS `getpeereid` `:uid :gid` | no | IPv4 *(0.10.0)*: `setsockopt` through `c-inline` |
+| ABCL | yes | yes (Java 16+) | `(:user name :group name)`: Java's `SO_PEERCRED` gives names, not numbers | no | yes *(0.10.0)*: java.nio `DatagramChannel.join` → `MembershipKey`, `setOption(IP_MULTICAST_*)` |
 
 Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (AF_UNIX, AF_PIPE) in the tests, through `uv` when it is on PATH.
 
@@ -240,7 +240,7 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 | ABCL *(0.9.0)* | the socket's java.nio channel, non-blocking (`SocketChannel.read` / `write`) | a java.nio `Selector`, in slices of at most 0.2 s |
 | ECL | the descriptor: non-blocking `recv` / `send` (`c-inline`) | `poll(2)` in 0.2 s slices |
 | others | the usocket stream | reads: `usocket:wait-for-input`; **writes are unbounded** |
-| UDP outside SBCL *(0.9.0)* | a usocket datagram socket (ECL *(0.9.1)*: non-blocking `recvfrom` through `c-inline`) | `usocket:wait-for-input` in slices of at most 0.1 s (`udp-close` is seen within one) |
+| UDP outside SBCL *(0.9.0)* | a usocket datagram socket (ECL *(0.9.1)*: non-blocking `recvfrom` through `c-inline`; CCL and ABCL *(0.10.0)*: opened by io-socket in the address's own family) | `usocket:wait-for-input` in slices of at most 0.1 s (`udp-close` is seen within one) |
 
 ### Limits
 
@@ -252,9 +252,9 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 - After `close` from another thread the descriptor is freed; a waiter woken by it returns end of file even if its next system call fails on the closed descriptor. Prefer `deadline-stream-shutdown` from the other thread and `close` from the owner.
 - Windows: if the per-stream wake socket cannot be created, a shutdown wakes a waiter at the next 1 s `select()` slice.
 - `io-socket/tls` is SBCL only, and not tested on Windows (cl+ssl's own handshake waits use `wait-until-fd-usable`).
-- UDP outside SBCL *(0.9.0)*: multicast (`udp-join-group`, `udp-leave-group`, `udp-set-multicast`) signals `io-protocol:io-unimplemented`; `reuse-address` is set after bind (usocket binds when it opens), so it does not help a second bind; `udp-connect` on an open socket re-opens it on the same local port, connected (datagrams already queued are dropped); ECL: IPv4 only for UDP and TCP connect (`io-unimplemented` for IPv6). On SBCL a receive on a connected UDP socket outside Linux may take up to 0.5 s to notice `udp-close`.
+- UDP outside SBCL *(0.9.0)*: on ECL `reuse-address` is set after bind, so it does not help a second bind (CCL and ABCL set it before bind since 0.10.0); ABCL multicast needs an interface: with none given, `udp-join-group` takes the first one that is up and does multicast (loopback only when there is no other); ECL multicast is IPv4 only, as its UDP; `udp-connect` on an open socket re-opens it on the same local port, connected (datagrams already queued are dropped); ECL: IPv4 only for UDP and TCP connect (`io-unimplemented` for IPv6). On SBCL a receive on a connected UDP socket outside Linux may take up to 0.5 s to notice `udp-close`.
 - Outside SBCL `deadline-stream-pending-input` has no kernel count: it pulls what is readable into the stream's buffer and returns `(values buffered nil)`.
-- usocket 0.8.9 gaps met on the way (worked around here): ABCL `wait-for-input` with a timeout under 1 ms waits forever; ABCL and ECL have no `:broadcast` socket option and CCL reads it back wrong; ECL's timed `socket-connect` fails with EINVAL, it cannot open an unconnected datagram socket, its `socket-receive` leaves the datagram queued (each receive returns the first one again), and its socket streams block on a deaf peer (writes and `close`).
+- usocket 0.8.9 gaps met on the way (worked around here): ABCL `wait-for-input` with a timeout under 1 ms waits forever; ABCL and ECL have no `:broadcast` socket option and CCL reads it back wrong; CCL and ABCL open every datagram socket as a dual-stack IPv6 one, even for an IPv4 address, so IPv4 multicast options fail on macOS (0.10.0 opens it in the address's own family); no multicast API on any Lisp; ECL's timed `socket-connect` fails with EINVAL, it cannot open an unconnected datagram socket, its `socket-receive` leaves the datagram queued (each receive returns the first one again), and its socket streams block on a deaf peer (writes and `close`).
 - Per-call overhead: a byte-at-a-time `read-byte` goes through Gray-stream dispatch (about 3.5× usocket's fd-stream per call on SBCL), which disappears behind syscalls in request/response traffic (1.08×) and is absent from `read-sequence` (bulk ≤ 1×). Run `cl-repo test --system io-socket/bench` for numbers.
 
 ## License

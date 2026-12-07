@@ -167,8 +167,8 @@
   (with-udp (r :host "0.0.0.0" :reuse-address t :read-timeout 2)
     (let ((group "239.255.42.99")
           (port (udp-socket-local-port r)))
+      ;; io-protocol#39: every Lisp joins; only the host may refuse
       (let ((joined (handler-case (progn (udp-join-group r group :interface "127.0.0.1") t)
-                      (io-protocol:io-unimplemented (e) (format nil "~a" e))
                       (io-socket-error (e) (format nil "~a" e)))))
         (if (not (eq joined t))
             (skip (format nil "no multicast on loopback: ~a" joined))
@@ -183,13 +183,15 @@
               (ok (null (udp-leave-group r group :interface "127.0.0.1")) "leave")))))))
 
 (deftest udp-multicast-ipv6-on-loopback
-  (if (not (ipv6-loopback-p))
-      (skip "no IPv6 loopback on this host")
+  (cond
+    #+ecl ((skip "ECL UDP is IPv4 only (README, Limits)"))
+    ((not (ipv6-loopback-p))
+     (skip "no IPv6 loopback on this host"))
+    (t
       ;; interface 1: the loopback interface's index on Linux, macOS and Windows
       (with-udp (r :host "::" :reuse-address t :read-timeout 2)
         (let* ((group "ff02::4242:1")
                (joined (handler-case (progn (udp-join-group r group :interface 1) t)
-                         (io-protocol:io-unimplemented (e) (format nil "~a" e))
                          (io-socket-error (e) (format nil "~a" e)))))
           (if (not (eq joined t))
               (skip (format nil "no IPv6 multicast on loopback: ~a" joined))
@@ -205,7 +207,7 @@
                         (if (eq r2 :timeout)
                             (skip "joined, but this host routes no IPv6 multicast over loopback")
                             (ok (eql 1 r2) "group datagram arrived")))))
-                (ok (null (udp-leave-group r group :interface 1)) "leave")))))))
+                (ok (null (udp-leave-group r group :interface 1)) "leave"))))))))
 
 (deftest udp-open-on-a-busy-port-is-a-socket-error
   (with-udp (a :host "127.0.0.1")
