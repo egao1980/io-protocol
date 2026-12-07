@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.7.0"
+  :version "0.8.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
@@ -13,12 +13,14 @@
                (:file "stream")
                (:file "connect")
                (:file "listen")
-               (:file "udp"))
+               (:file "udp")
+               (:file "unix")
+               (:file "pipe"))
   :in-order-to ((test-op (test-op "io-socket/tests"))))
 
 (defsystem "io-socket/tls"
   :description "TLS-STREAM: cl+ssl over a deadline-stream, shared by a reader and a writer thread (SBCL)"
-  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.5") "bordeaux-threads")
+  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.9") "bordeaux-threads")
   :pathname "socket"
   :components ((:file "tls")))
 
@@ -35,7 +37,9 @@
                (:file "deadline-test")
                (:file "listen-test")
                (:file "tls-eof-test")
-               (:file "udp-test"))
+               (:file "udp-test")
+               (:file "unix-test")
+               (:file "pipe-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

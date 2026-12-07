@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.7.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket and trivial-gray-streams; no cffi (SBCL uses sb-alien). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.8.0`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -188,6 +188,38 @@ At most one reader thread and one writer thread at a time. The handshake itself 
                    (lambda (c) (log-cut-short c) (continue c))))
     (loop for b = (read-byte tls nil) while b collect b)))
 ```
+
+### Unix-domain sockets and Windows named pipes *(0.8.0, SBCL)*
+
+```lisp
+(stack-io-socket:with-unix-listener (l "/tmp/app.sock" :mode #o600)
+  (let ((s (stack-io-socket:socket-accept l :timeout 5 :read-timeout 5)))
+    (stack-io-socket:socket-peer-credentials s)   ; → (:pid 4242 :uid 501 :gid 20)
+    (read-byte s)))
+
+(with-open-stream (c (stack-io-socket:unix-connect "/tmp/app.sock" :connect-timeout 2))
+  (write-byte 7 c) (force-output c))
+```
+
+| API | |
+|-----|--|
+| `unix-connect path &key connect-timeout read-timeout write-timeout abstract` | → `deadline-stream` over AF_UNIX. A missing path or no listener: `io-socket-error`. |
+| `unix-listen path &key backlog mode (unlink-stale t) abstract` | → `socket-listener`; `socket-accept`, `tls-accept`, `close-listener` work as for TCP. A stale socket file (nobody answers) is replaced; a live listener or a file that is not a socket is never touched. The liveness check connects once, so a live listener sees one connection that closes at once. MODE: permission bits, set before `listen()`. `close-listener` removes the file it made. |
+| `with-unix-listener (var path &rest keys) &body` | `unix-listen`, then `close-listener`. |
+| `socket-listener-path` | The path, abstract name or pipe name; NIL for TCP. `socket-listener-port` / `-host` are NIL on those listeners. |
+| `socket-peer-credentials stream` | Plist of what the OS reports: Linux `SO_PEERCRED` (`:pid :uid :gid`), macOS `getpeereid` + `LOCAL_PEERPID` (`:pid :uid :gid`), BSD `getpeereid` (`:uid :gid`), Windows `SIO_AF_UNIX_GETPEERPID` / named pipes `GetNamedPipe*ProcessId` (`:pid`). |
+| `pipe-listen name &key instances buffer-size (reject-remote t) message` | Windows named pipe server (`"svc"` = `\\.\pipe\svc`) → `pipe-listener` for `socket-accept`. A taken name: `io-socket-error`. MESSAGE: message-type pipe, one message per flush (Python `multiprocessing.connection` clients need it). |
+| `pipe-connect name &key connect-timeout read-timeout write-timeout` | → `deadline-stream` over the pipe; waits while all instances are busy. |
+| `tls-stream-info tls` | *(io-protocol#31)* `(:version "TLSv1.3" :cipher "TLS_AES_256_GCM_SHA384" :group "X25519MLKEM768")`, read under the stream's lock; NIL once closed. Needs cl-stack-ssl 3.5.9.9. |
+
+Per OS:
+
+- **Linux**: abstract names with `:abstract t` or a leading NUL (Python's spelling); no file, no MODE.
+- **macOS / BSD**: paths up to 103 octets; `close-listener` wakes accept with one connect to the path.
+- **Windows** (10 1803+): AF_UNIX through a small sb-bsd-sockets class (SBCL leaves it out there); MODE is ignored (the file takes its directory's ACL). Named pipes use overlapped `ReadFile` / `WriteFile` / `ConnectNamedPipe`, waits on the I/O event plus a wake event (`deadline-stream-shutdown`, `close-listener`) in slices of at most 1 s, `CancelIoEx` on timeout. TLS needs a socket descriptor, so it does not run over a pipe.
+- Other Lisps: `io-protocol:io-unimplemented`.
+
+Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (AF_UNIX, AF_PIPE) in the tests, through `uv` when it is on PATH.
 
 ### Mechanism per platform
 

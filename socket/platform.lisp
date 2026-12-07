@@ -39,7 +39,6 @@
     (sb-alien:define-alien-routine ("setsockopt" %unix-setsockopt) sb-alien:int
       (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int)
       (value sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
-    #+darwin
     (sb-alien:define-alien-routine ("getsockopt" %unix-getsockopt) sb-alien:int
       (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int)
       (value sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
