@@ -3,7 +3,9 @@
 ;;;; UDP-SOCKET (io-protocol#20): datagrams with the same deadlines and
 ;;;; conditions as DEADLINE-STREAM. SBCL: sb-bsd-sockets plus recvfrom() and
 ;;;; setsockopt() through sb-alien. CCL, ECL, ABCL (io-protocol#34): a usocket
-;;;; datagram socket, waits through USOCKET:WAIT-FOR-INPUT in short slices.
+;;;; datagram socket, waits through USOCKET:WAIT-FOR-INPUT in short slices;
+;;;; multicast (io-protocol#39) through setsockopt() on the descriptor (CCL,
+;;;; ECL) or java.nio (ABCL).
 ;;;;
 ;;;; Every receive goes into a 64 KiB buffer of the socket's own (the largest
 ;;;; UDP payload fits), so the datagram's full size is known on every OS and a
@@ -34,6 +36,8 @@
          :type octets)
    ;; (count) of threads inside a wait on FD, as in DEADLINE-STREAM
    (waiters :initform (list 0))
+   ;; ABCL: ((group interface) . MembershipKey) for UDP-LEAVE-GROUP
+   (memberships :initform nil)
    (closed :initform nil))
   (:documentation "A UDP socket. Made by UDP-OPEN; closed by UDP-CLOSE from any thread."))
 
@@ -183,12 +187,65 @@ an octet vector of 4 or 16."
         (unless ok
           (ignore-errors (sb-bsd-sockets:socket-close sock))))))
 
-  (defun %usocket-udp (local-address local-port remote-address remote-port)
+  #+ccl
+  (defun %ccl-udp (local-address local-port remote-address remote-port reuse)
+    ;; usocket 0.8.9 on CCL tries :internet6 first, so even 127.0.0.1 gets an
+    ;; AF_INET6 socket (v4-mapped) and IPv4 socket options fail on macOS.
+    ;; Open the socket in the address's own family.
+    (let* ((family (if (= 16 (length local-address)) :internet6 :internet))
+           (local (ccl:resolve-address :host (usocket::host-to-hostname local-address)
+                                       :port local-port :socket-type :datagram
+                                       :address-family family))
+           (remote (and remote-address
+                        (ccl:resolve-address :host (usocket::host-to-hostname remote-address)
+                                             :port remote-port :socket-type :datagram
+                                             :address-family family)))
+           (sock (apply #'ccl:make-socket :type :datagram :address-family family
+                                          :local-address local :format :binary
+                                          :reuse-address (and reuse t)
+                                          (and remote (list :remote-address remote)))))
+      (usocket::make-datagram-socket sock :connected-p (and remote t))))
+
+  #+abcl
+  (defun %abcl-udp (local-address local-port remote-address remote-port reuse)
+    ;; usocket 0.8.9 on ABCL opens a dual-stack (IPv6) DatagramChannel: an IPv4
+    ;; multicast send from it fails on macOS. Open the channel in the
+    ;; address's own family.
+    (flet ((sockaddr (octets port)
+             (java:jnew "java.net.InetSocketAddress"
+                        (java:jstatic "getByName" "java.net.InetAddress"
+                                      (usocket::host-to-hostname octets))
+                        port)))
+      (let* ((v6 (= 16 (length local-address)))
+             (ch (java:jstatic "open" "java.nio.channels.DatagramChannel"
+                               (java:jfield "java.net.StandardProtocolFamily"
+                                            (if v6 "INET6" "INET"))))
+             (ok nil))
+        (unwind-protect
+             (progn
+               (when reuse
+                 (java:jcall "setOption" ch
+                             (java:jfield "java.net.StandardSocketOptions" "SO_REUSEADDR")
+                             java:+true+))
+               (java:jcall "bind" ch (sockaddr local-address local-port))
+               (when remote-address
+                 (java:jcall "connect" ch (sockaddr remote-address remote-port)))
+               (prog1 (usocket::make-datagram-socket (java:jcall "socket" ch)
+                                                     :connected-p (and remote-address t))
+                 (setf ok t)))
+          (unless ok
+            (ignore-errors (java:jcall "close" ch)))))))
+
+  (defun %usocket-udp (local-address local-port remote-address remote-port
+                       &optional reuse)
     "A usocket datagram socket bound to LOCAL-ADDRESS:LOCAL-PORT, connected to
-REMOTE-ADDRESS:REMOTE-PORT when given."
+REMOTE-ADDRESS:REMOTE-PORT when given. REUSE: SO_REUSEADDR before bind (CCL, ABCL)."
+    #-(or ccl abcl) (declare (ignore reuse))
     (handler-case
         #+ecl (%ecl-udp local-address local-port remote-address remote-port)
-        #-ecl
+        #+ccl (%ccl-udp local-address local-port remote-address remote-port reuse)
+        #+abcl (%abcl-udp local-address local-port remote-address remote-port reuse)
+        #-(or ecl ccl abcl)
         (usocket:socket-connect remote-address remote-port
                                 :protocol :datagram
                                 :element-type '(unsigned-byte 8)
@@ -228,7 +285,7 @@ signals IO-SOCKET-ERROR."
                         (or r (error 'io-socket-error
                                      :message (format nil "~a has no ~:[IPv4~;IPv6~] address"
                                                       connect-host v6))))))
-         (us (%usocket-udp address port remote (and remote connect-port)))
+         (us (%usocket-udp address port remote (and remote connect-port) reuse-address))
          (ok nil))
     (unwind-protect
          (let ((s (make-instance 'udp-socket
@@ -584,25 +641,57 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
 (defconstant +ipv6-join-group+ #+linux 20 #-linux 12)
 (defconstant +ipv6-leave-group+ #+linux 21 #-linux 13)
 
-#+sbcl
+;;; setsockopt() with an octet vector as the value: SBCL sb-alien, CCL
+;;; EXTERNAL-CALL, ECL c-inline, all on the socket's descriptor
+;;; (io-protocol#39). The option values below (ip_mreq, ipv6_mreq, int, and
+;;; u_char on macOS) are built once for all three. ABCL has no descriptor: it
+;;; goes through java.nio (further down).
+
+#-abcl
+(defun %udp-os-fd (s)
+  "S's OS descriptor."
+  #+sbcl (udp-socket-fd s)
+  #+ccl (ccl::socket-device (usocket:socket (udp-socket-socket s)))
+  #+ecl (%ecl-fd (udp-socket-socket s))
+  #-(or sbcl ccl ecl) (progn s (%unsupported-udp "UDP multicast")))
+
+#+ccl
+(defun %ccl-setsockopt (fd level name v)
+  "→ (values rv errno)."
+  (declare (type octets v))
+  (ccl::%stack-block ((p (max 1 (length v))))
+    (dotimes (i (length v))
+      (setf (ccl::%get-unsigned-byte p i) (aref v i)))
+    (let ((rv (ccl:external-call "setsockopt" :int fd :int level :int name
+                                 :address p :unsigned-int (length v) :int)))
+      (values rv (if (minusp rv) (abs (ccl::%get-errno)) 0)))))
+
+#-abcl
 (defun %setsockopt-octets (s level name octets what)
   "setsockopt(LEVEL, NAME) with OCTETS as the option value; failure signals
 IO-SOCKET-ERROR."
-  (let ((fd (udp-socket-fd s))
+  (let ((fd (%udp-os-fd s))
         (v (coerce octets 'octets)))
     (multiple-value-bind (rv code)
+        #+sbcl
         (sb-sys:with-pinned-objects (v)
           #-win32
           (let ((rv (%unix-setsockopt fd level name (sb-sys:vector-sap v) (length v))))
             (values rv (if (minusp rv) (sb-alien:get-errno) 0)))
           #+win32
           (%ws-call (%ws-setsockopt fd level name (sb-sys:vector-sap v) (length v))))
+        #+ccl (%ccl-setsockopt fd level name v)
+        #+ecl (%ecl-setsockopt fd level name v)
+        #-(or sbcl ccl ecl) (values fd level name v (%unsupported-udp "UDP multicast"))
       (when (minusp rv)
         (error 'io-socket-error
                :code code
                :message (format nil "~a failed: ~a" what
-                                #-win32 (sb-int:strerror code)
-                                #+win32 (%wsa-error-name code)))))
+                                #+(and sbcl (not win32)) (sb-int:strerror code)
+                                #+(and sbcl win32) (%wsa-error-name code)
+                                #+ccl (ccl::%strerror code)
+                                #+ecl (%ecl-strerror code)
+                                #-(or sbcl ccl ecl) code))))
     nil))
 
 (defun %u32-octets (n)
@@ -612,18 +701,19 @@ IO-SOCKET-ERROR."
       (setf (aref v #+big-endian (- 3 i) #-big-endian i)
             (ldb (byte 8 (* 8 i)) n)))))
 
-#+sbcl
 (defun %v4-literal (host what)
   (let ((a (find 4 (%resolve host) :key #'length)))
     (or a (error 'io-socket-error :message (format nil "~a: ~a is not an IPv4 address" what host)))))
 
-#+sbcl
+(defun %v6-group (group)
+  (or (find 16 (%resolve group) :key #'length)
+      (error 'io-socket-error :message (format nil "~a is not an IPv6 group" group))))
+
+#-abcl
 (defun %membership (s group interface join)
   (%udp-check-open s)
   (if (%v6-socket-p s)
-      (let ((g (find 16 (%resolve group) :key #'length)))
-        (unless g
-          (error 'io-socket-error :message (format nil "~a is not an IPv6 group" group)))
+      (let ((g (%v6-group group)))
         (check-type interface (or null (integer 0)))
         (%setsockopt-octets s +ipproto-ipv6+
                             (if join +ipv6-join-group+ +ipv6-leave-group+)
@@ -637,25 +727,8 @@ IO-SOCKET-ERROR."
                                            (vector 0 0 0 0)))
                           (if join "IP_ADD_MEMBERSHIP" "IP_DROP_MEMBERSHIP"))))
 
-(defun udp-join-group (socket group &key interface)
-  "Join multicast GROUP on SOCKET. IPv4: INTERFACE is the local address of the
-interface (default: the kernel's choice). IPv6: INTERFACE is the interface
-index (0: the kernel's choice). → NIL; failure signals IO-SOCKET-ERROR."
-  #+sbcl (%membership socket group interface t)
-  #-sbcl (progn socket group interface (%unsupported-udp "UDP multicast")))
-
-(defun udp-leave-group (socket group &key interface)
-  "Leave multicast GROUP (the same INTERFACE as UDP-JOIN-GROUP). → NIL."
-  #+sbcl (%membership socket group interface nil)
-  #-sbcl (progn socket group interface (%unsupported-udp "UDP multicast")))
-
-(defun udp-set-multicast (socket &key (loop nil loop-p) ttl interface)
-  "Set SOCKET's outgoing multicast options. LOOP: deliver our own group
-datagrams to local members too. TTL: hop limit (IPv4 TTL, IPv6 hops).
-INTERFACE: the outgoing interface (IPv4 local address, IPv6 index). → NIL."
-  (%udp-check-open socket)
-  #-sbcl (progn loop loop-p ttl interface (%unsupported-udp "UDP multicast"))
-  #+sbcl
+#-abcl
+(defun %set-multicast (socket loop loop-p ttl interface)
   (let ((v6 (%v6-socket-p socket)))
     (when interface
       (if v6
@@ -664,7 +737,6 @@ INTERFACE: the outgoing interface (IPv4 local address, IPv6 index). → NIL."
           (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-if+
                               (%v4-literal interface "interface") "IP_MULTICAST_IF")))
     (when ttl
-      (check-type ttl (integer 0 255))
       (if v6
           (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-hops+
                               (%u32-octets ttl) "IPV6_MULTICAST_HOPS")
@@ -678,5 +750,111 @@ INTERFACE: the outgoing interface (IPv4 local address, IPv6 index). → NIL."
                                 (%u32-octets flag) "IPV6_MULTICAST_LOOP")
             (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-loop+
                                 #+darwin (vector flag) #-darwin (%u32-octets flag)
-                                "IP_MULTICAST_LOOP")))))
+                                "IP_MULTICAST_LOOP"))))))
+
+;;; ABCL: the usocket datagram socket is a java.net.DatagramSocket made from a
+;;; DatagramChannel. join(group, NetworkInterface) → a MembershipKey, kept in
+;;; the socket's MEMBERSHIPS until UDP-LEAVE-GROUP drops it; outgoing options
+;;; through setOption(StandardSocketOptions.IP_MULTICAST_*). Java needs an
+;;; interface: when none is given, the first one that is up and does multicast
+;;; (not loopback when there is another).
+
+#+abcl
+(progn
+  (defmacro %with-java-errors ((what) &body body)
+    `(handler-case (progn ,@body)
+       (io-socket-error (e) (error e))
+       (error (e) (%udp-fail ,what e))))
+
+  (defun %abcl-dchannel (s)
+    (java:jcall "getChannel" (usocket:socket (udp-socket-socket s))))
+
+  (defun %abcl-inet (octets)
+    (java:jstatic "getByName" "java.net.InetAddress"
+                  (if (= 4 (length octets))
+                      (usocket:vector-quad-to-dotted-quad octets)
+                      (usocket:vector-to-ipv6-host octets))))
+
+  (defun %abcl-default-interface ()
+    (let ((all (java:jstatic "getNetworkInterfaces" "java.net.NetworkInterface"))
+          (loopback nil))
+      (loop while (java:jcall "hasMoreElements" all)
+            do (let ((ni (java:jcall "nextElement" all)))
+                 (when (java:jcall "isUp" ni)
+                   (cond ((java:jcall "isLoopback" ni) (setf loopback (or loopback ni)))
+                         ((java:jcall "supportsMulticast" ni) (return-from %abcl-default-interface ni))))))
+      (or loopback
+          (error 'io-socket-error :message "no network interface for multicast"))))
+
+  (defun %abcl-interface (s interface)
+    "INTERFACE (IPv4: a local address; IPv6: an index, 0 or NIL: any) as a
+java.net.NetworkInterface."
+    (let ((ni (cond ((or (null interface) (eql interface 0)) (%abcl-default-interface))
+                    ((%v6-socket-p s)
+                     (check-type interface (integer 0))
+                     (java:jstatic "getByIndex" "java.net.NetworkInterface" interface))
+                    (t (java:jstatic "getByInetAddress" "java.net.NetworkInterface"
+                                     (%abcl-inet (%v4-literal interface "interface")))))))
+      (or ni (error 'io-socket-error
+                    :message (format nil "no network interface ~a" interface)))))
+
+  (defun %abcl-option (name)
+    (java:jfield "java.net.StandardSocketOptions" name))
+
+  (defun %membership (s group interface join)
+    (%udp-check-open s)
+    (let* ((g (if (%v6-socket-p s) (%v6-group group) (%v4-literal group "group")))
+           (k (list g interface))
+           (entry (assoc k (slot-value s 'memberships) :test #'equalp)))
+      (cond (join
+             (when entry
+               (error 'io-socket-error
+                      :message (format nil "IP_ADD_MEMBERSHIP failed: already a member of ~a" group)))
+             (let ((key (%with-java-errors ("IP_ADD_MEMBERSHIP")
+                          (java:jcall "join" (%abcl-dchannel s) (%abcl-inet g)
+                                      (%abcl-interface s interface)))))
+               (push (cons k key) (slot-value s 'memberships))))
+            ((null entry)
+             (error 'io-socket-error
+                    :message (format nil "IP_DROP_MEMBERSHIP failed: not a member of ~a" group)))
+            (t
+             (%with-java-errors ("IP_DROP_MEMBERSHIP")
+               (java:jcall "drop" (cdr entry)))
+             (setf (slot-value s 'memberships)
+                   (remove entry (slot-value s 'memberships)))))
+      nil))
+
+  (defun %set-multicast (socket loop loop-p ttl interface)
+    (let ((ch (%abcl-dchannel socket)))
+      (when interface
+        (%with-java-errors ("IP_MULTICAST_IF")
+          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_IF")
+                      (%abcl-interface socket interface))))
+      (when ttl
+        (%with-java-errors ("IP_MULTICAST_TTL")
+          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_TTL")
+                      (java:jstatic "valueOf" "java.lang.Integer" ttl))))
+      (when loop-p
+        (%with-java-errors ("IP_MULTICAST_LOOP")
+          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_LOOP")
+                      (if loop java:+true+ java:+false+)))))))
+
+(defun udp-join-group (socket group &key interface)
+  "Join multicast GROUP on SOCKET. IPv4: INTERFACE is the local address of the
+interface (default: the kernel's choice). IPv6: INTERFACE is the interface
+index (0: the kernel's choice). → NIL; failure signals IO-SOCKET-ERROR."
+  (%membership socket group interface t))
+
+(defun udp-leave-group (socket group &key interface)
+  "Leave multicast GROUP (the same INTERFACE as UDP-JOIN-GROUP). → NIL."
+  (%membership socket group interface nil))
+
+(defun udp-set-multicast (socket &key (loop nil loop-p) ttl interface)
+  "Set SOCKET's outgoing multicast options. LOOP: deliver our own group
+datagrams to local members too. TTL: hop limit (IPv4 TTL, IPv6 hops).
+INTERFACE: the outgoing interface (IPv4 local address, IPv6 index). → NIL."
+  (%udp-check-open socket)
+  (when ttl
+    (check-type ttl (integer 0 255)))
+  (%set-multicast socket loop loop-p ttl interface)
   nil)

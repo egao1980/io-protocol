@@ -96,6 +96,17 @@ sender's address octets and port; NIL when nothing is queued; a negative errno.
         (error 'io-socket-error :message "a socket option call failed"))
       rv))
 
+  (defun %ecl-setsockopt (fd level name v)
+    "setsockopt with the octets V as the value (io-protocol#39). → (values rv errno)."
+    (declare (type octets v))
+    (let ((err (ffi:c-inline (fd level name v) (:int :int :int :object) :int
+                             "{ @(return) = setsockopt(#0, #1, #2, (#3)->vector.self.b8,
+                           (socklen_t)(#3)->vector.dim) < 0 ? errno : 0; }")))
+      (values (if (zerop err) 0 -1) err)))
+
+  (defun %ecl-strerror (code)
+    (ffi:c-inline (code) (:int) :cstring "strerror(#0)" :one-liner t))
+
   (defun %ecl-so-error (fd)
     (ffi:c-inline (fd) (:int) :int "{ int v = 0; socklen_t n = sizeof v;
   @(return) = getsockopt(#0, SOL_SOCKET, SO_ERROR, &v, &n) < 0 ? errno : v; }"))
