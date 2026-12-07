@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.10.0"
+  :version "0.10.1"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
@@ -41,6 +41,7 @@
                (:file "listen-test")
                (:file "tls-eof-test" :if-feature :sbcl)
                (:file "udp-test")
+               (:file "ipv6-test")
                (:file "unix-test")
                (:file "pipe-test"))
   :perform (test-op (o c)

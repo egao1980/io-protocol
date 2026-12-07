@@ -251,9 +251,12 @@ REMOTE-ADDRESS:REMOTE-PORT when given. REUSE: SO_REUSEADDR before bind (CCL, ABC
                                 :element-type '(unsigned-byte 8)
                                 :local-host local-address
                                 :local-port local-port)
+      (io-protocol:io-unimplemented (e)
+        (error e))
       (error (e)
         (%udp-fail (format nil "UDP bind to ~a:~a~@[ / connect to ~a~]~@[:~a~] failed"
-                           local-address local-port remote-address remote-port)
+                           (%address-text local-address) local-port
+                           (%address-text remote-address) remote-port)
                    e)))))
 
 (defun udp-open (&key host (port 0) connect-host connect-port family
@@ -280,7 +283,10 @@ signals IO-SOCKET-ERROR."
                          (%wildcard t))
                         (t (%wildcard nil))))
          (v6 (= 16 (length address)))
-         (remote (and connect-host
+         (remote (and #+ecl
+                      (or (not v6)    ; io-protocol#41
+                          (error 'io-protocol:io-unimplemented :message "io-socket IPv6 UDP on ECL"))
+                      connect-host
                       (let ((r (find (if v6 16 4) (%resolve connect-host) :key #'length)))
                         (or r (error 'io-socket-error
                                      :message (format nil "~a has no ~:[IPv4~;IPv6~] address"
