@@ -155,6 +155,18 @@
           (close c :abort t)
           (close s :abort t))))))
 
+(deftest peer-credentials-refuse-tcp
+  ;; io-protocol#35: macOS getpeereid() on TCP gave (:uid 0 :gid 0), i.e. root
+  (with-listener (l "127.0.0.1" 0)
+    (let* ((c (socket-connect "127.0.0.1" (socket-listener-port l) :connect-timeout 5))
+           (s (socket-accept l :timeout 5)))
+      (unwind-protect
+           (progn
+             (ok (signals (socket-peer-credentials c) 'io-socket-error) "client side")
+             (ok (signals (socket-peer-credentials s) 'io-socket-error) "server side"))
+        (close c :abort t)
+        (close s :abort t)))))
+
 (deftest unix-abstract-namespace
   #-linux (skip "abstract names: Linux only")
   #+linux

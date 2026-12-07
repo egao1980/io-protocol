@@ -104,6 +104,34 @@ character means the abstract namespace (Python's spelling)."
     (sb-alien:define-alien-routine ("getpeereid" %unix-getpeereid) sb-alien:int
       (fd sb-alien:int) (uid sb-sys:system-area-pointer) (gid sb-sys:system-area-pointer)))
 
+  #-win32
+  (sb-alien:define-alien-routine ("getsockname" %unix-getsockname) sb-alien:int
+    (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
+  #+win32
+  (sb-alien:define-alien-routine ("getsockname" %ws-getsockname) sb-alien:int
+    (s (sb-alien:unsigned 64)) (addr sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
+
+  (defun %sys-socket-family (fd)
+    "FD's address family from getsockname(): an integer (AF_UNIX is 1 on every
+OS), or NIL when getsockname() fails. BSD/macOS keep sa_len in octet 0 and
+sa_family in octet 1; Linux and Windows a 16-bit sa_family (little-endian)."
+    (let ((addr (make-array 128 :element-type '(unsigned-byte 8) :initial-element 0))
+          (len (make-array 1 :element-type '(unsigned-byte 32) :initial-element 128)))
+      (sb-sys:with-pinned-objects (addr len)
+        (let ((rv #-win32 (%unix-getsockname fd (sb-sys:vector-sap addr) (sb-sys:vector-sap len))
+                  #+win32 (%ws-getsockname fd (sb-sys:vector-sap addr) (sb-sys:vector-sap len))))
+          (and (zerop rv)
+               #+(or darwin bsd) (aref addr 1)
+               #-(or darwin bsd) (+ (aref addr 0) (* 256 (aref addr 1))))))))
+
+  (defun %local-socket-p (stream)
+    "True when STREAM's socket is AF_UNIX, as both the kernel (getsockname)
+and the Lisp socket object say."
+    (let ((sock (usocket:socket (deadline-stream-socket stream))))
+      (and #+win32 (typep sock '%win-local-socket)
+           #-win32 (typep sock 'sb-bsd-sockets:local-socket)
+           (eql 1 (%sys-socket-family (deadline-stream-fd stream))))))
+
   ;; --- sockets and errors -----------------------------------------------------
 
   (defun %errno (e)
@@ -378,6 +406,12 @@ Signals IO-SOCKET-ERROR when STREAM is not a Unix-domain socket."
   #+(and sbcl win32)
   (when (slot-value stream 'pipe)
     (return-from socket-peer-credentials (list :pid (%pipe-peer-pid stream))))
+  #+sbcl
+  (unless (%local-socket-p stream)
+    ;; io-protocol#35: macOS getpeereid() succeeds on TCP with uid 0 / gid 0
+    (error 'io-socket-error
+           :stream stream
+           :message "peer credentials: not a Unix-domain socket"))
   #+sbcl
   (let ((fd (deadline-stream-fd stream)))
     (flet ((fail (operation code)
