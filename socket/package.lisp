@@ -23,6 +23,12 @@
    #:socket-listener-fd
    #:socket-listener-host
    #:socket-listener-port
+   #:socket-listener-path
+   ;; Unix-domain sockets
+   #:unix-connect
+   #:unix-listen
+   #:with-unix-listener
+   #:socket-peer-credentials
    #:deadline-stream-buffered-input
    #:deadline-stream-pending-input
    ;; deadlines
@@ -50,6 +56,7 @@
    #:tls-stream-ssl-stream
    #:tls-accept
    #:tls-stream-ragged-eof-p
+   #:tls-stream-info
    #:*tls-strict-eof*
    #:tls-error
    #:tls-io-error

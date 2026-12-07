@@ -22,6 +22,13 @@
            :documentation "The usocket:stream-server-usocket.")
    (fd :initarg :fd :initform nil :reader socket-listener-fd
        :documentation "The OS descriptor (SBCL), or NIL.")
+   (path :initarg :path :initform nil :reader socket-listener-path
+         :documentation "UNIX-LISTEN: the socket file's path, or the name in Linux's
+abstract namespace. NIL for TCP.")
+   (abstract :initarg :abstract :initform nil)
+   ;; UNIX-LISTEN: what CLOSE-LISTENER unlinks: (dev . ino) of the socket file
+   ;; this listener made (Unix), T (Windows) or NIL
+   (file-id :initarg :file-id :initform nil)
    ;; Windows: loopback UDP socket every accept wait also watches (%MAKE-WAKE)
    (wake :initarg :wake :initform nil)
    ;; (count) of threads inside a wait on FD, as in DEADLINE-STREAM
@@ -32,9 +39,10 @@ takes connections from it; CLOSE-LISTENER closes it from any thread."))
 
 (defmethod print-object ((l socket-listener) out)
   (print-unreadable-object (l out :type t :identity t)
-    (if (slot-value l 'closed)
-        (format out "closed")
-        (format out "~a port ~a" (socket-listener-host l) (socket-listener-port l)))))
+    (cond ((slot-value l 'closed) (format out "closed"))
+          ((socket-listener-path l)
+           (format out "~:[~;abstract ~]~s" (slot-value l 'abstract) (socket-listener-path l)))
+          (t (format out "~a port ~a" (socket-listener-host l) (socket-listener-port l))))))
 
 (defun open-listener-p (listener)
   "True until CLOSE-LISTENER."
@@ -42,12 +50,16 @@ takes connections from it; CLOSE-LISTENER closes it from any thread."))
   (not (slot-value listener 'closed)))
 
 (defun socket-listener-port (listener)
-  "The local port: the one chosen by the OS when SOCKET-LISTEN got port 0."
-  (usocket:get-local-port (socket-listener-socket listener)))
+  "The local port: the one chosen by the OS when SOCKET-LISTEN got port 0.
+NIL for a Unix-domain listener."
+  (unless (socket-listener-path listener)
+    (usocket:get-local-port (socket-listener-socket listener))))
 
 (defun socket-listener-host (listener)
-  "The local address, an octet vector (4 for IPv4, 16 for IPv6)."
-  (usocket:get-local-address (socket-listener-socket listener)))
+  "The local address, an octet vector (4 for IPv4, 16 for IPv6). NIL for a
+Unix-domain listener (SOCKET-LISTENER-PATH)."
+  (unless (socket-listener-path listener)
+    (usocket:get-local-address (socket-listener-socket listener))))
 
 (defun socket-listen (host port &key (backlog 128) (reuse-address t))
   "Listen for TCP connections on HOST:PORT. → a SOCKET-LISTENER. HOST is an
@@ -175,7 +187,8 @@ algorithm on the new connection."
           (when (slot-value listener 'closed)
             (sb-bsd-sockets:socket-close sock)
             (return nil))
-          (return (%wrap-accepted sock read-timeout write-timeout nodelay))))
+          (return (%wrap-accepted sock read-timeout write-timeout
+                                  (and nodelay (null (socket-listener-path listener)))))))
       (let* ((stop (%earliest end *io-deadline*))
              (left (and stop (%ticks->seconds (- stop (%now))))))
         (if (and left (<= left 0))
@@ -237,7 +250,9 @@ Connections already accepted stay open. Idempotent. → T."
                  (handler-case (sb-bsd-sockets:socket-shutdown impl :direction :io)
                    (sb-bsd-sockets:socket-error () nil))
                  (when (plusp (car (slot-value listener 'waiters)))
-                   (setf poke (%poke-listener listener))))
+                   (setf poke (if (socket-listener-path listener)
+                                  (%poke-local-listener listener)
+                                  (%poke-listener listener)))))
                #+win32
                (%wake (slot-value listener 'wake)))
              (%await-waiters listener 1))
@@ -245,7 +260,9 @@ Connections already accepted stay open. Idempotent. → T."
         #+(and sbcl (not win32))
         (when poke (sb-bsd-sockets:socket-close poke))
         #+sbcl
-        (%close-wake (slot-value listener 'wake)))))
+        (%close-wake (slot-value listener 'wake))
+        #+sbcl
+        (%unlink-listener-file listener))))
   t)
 
 (defmacro with-listener ((var host port &rest keys) &body body)

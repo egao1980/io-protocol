@@ -26,7 +26,8 @@
     '("SSL-STREAM-HANDLE" "SSL-READ" "SSL-WRITE" "SSL-GET-ERROR" "SSL-SET-MODE"
       "SSL-SHUTDOWN" "SSL-FREE" "SIGNAL-SSL-IO-ERROR" "CHECK-SSL-IO-SURFACE"
       "+SSL-ERROR-WANT-READ+" "+SSL-ERROR-WANT-WRITE+" "+SSL-ERROR-ZERO-RETURN+"
-      "+SSL-MODE-ENABLE-PARTIAL-WRITE+" "+SSL-MODE-ACCEPT-MOVING-WRITE-BUFFER+")
+      "+SSL-MODE-ENABLE-PARTIAL-WRITE+" "+SSL-MODE-ACCEPT-MOVING-WRITE-BUFFER+"
+      "SSL-VERSION-NAME" "SSL-CIPHER-NAME" "SSL-GROUP-NAME")
     "What io-socket/tls uses from cl-stack-ssl.")
   (let* ((package (find-package "CL-STACK-SSL"))
          (missing (remove-if (lambda (name)
@@ -34,7 +35,7 @@
                                     (eq :external (nth-value 1 (find-symbol name package)))))
                              *required-cl-stack-ssl-symbols*)))
     (when missing
-      (error "io-socket/tls needs cl-stack-ssl 3.5.9.5 or later; it does not export ~
+      (error "io-socket/tls needs cl-stack-ssl 3.5.9.9 or later; it does not export ~
 ~{~a~^, ~}" missing))))
 
 ;; cl+ssl's stream accessor and the OpenSSL functions are there
@@ -418,3 +419,16 @@ condition as its cause); the listener stays open. STRICT-EOF: as WRAP-TLS."
                (setf ok t)))
         (unless ok
           (close raw :abort t))))))
+
+(defun tls-stream-info (stream)
+  "What STREAM's TLS connection negotiated, read under its lock (io-protocol#31).
+→ (:version \"TLSv1.3\" :cipher \"TLS_AES_256_GCM_SHA384\" :group \"X25519MLKEM768\"),
+or NIL once STREAM is closed. :GROUP is NIL when the OpenSSL in use cannot say
+(SSL_get0_group_name is OpenSSL 3.2+)."
+  (check-type stream tls-stream)
+  (bt2:with-lock-held ((slot-value stream 'lock))
+    (let ((handle (slot-value stream 'handle)))
+      (when handle
+        (list :version (cl-stack-ssl:ssl-version-name handle)
+              :cipher (cl-stack-ssl:ssl-cipher-name handle)
+              :group (ignore-errors (cl-stack-ssl:ssl-group-name handle)))))))
