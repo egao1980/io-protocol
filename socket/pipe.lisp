@@ -219,7 +219,7 @@ Win32 error code."
                       ((eq why :timeout) (return :timeout))
                       ((eq why :woken)
                        (if reading (return 0) (%check-not-shut s)))
-                      (t (return (fail why))))))))))
+                      (t (return (fail why)))))))))))
 
   (defun %pipe-read-some (s buf start end deadline)
     (%pipe-transfer s 'reader buf start end deadline))
@@ -314,7 +314,7 @@ Win32 error code."
                 (when connected
                   (let ((h pending))
                     (setf pending (%create-pipe-instance l nil))
-                    (return (%wrap-pipe h path t read-timeout write-timeout)))))))))))))
+                    (return (%wrap-pipe h path t read-timeout write-timeout))))))))))))
 
 ;;; --- listener class and public API ----------------------------------------------
 
