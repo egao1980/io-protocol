@@ -177,6 +177,10 @@ algorithm on the new connection."
   (check-type timeout (or null (real 0)))
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
+  #+(and sbcl win32)
+  (when (typep listener 'pipe-listener)
+    (return-from socket-accept
+      (%pipe-accept listener timeout read-timeout write-timeout)))
   (let ((end (%idle-end timeout)))
     (loop
       (when (slot-value listener 'closed)
@@ -236,6 +240,9 @@ returns NIL within milliseconds, and later ones return NIL at once; the
 descriptor is freed once the waiters left (at most about a second).
 Connections already accepted stay open. Idempotent. → T."
   (check-type listener socket-listener)
+  (when (and (typep listener 'pipe-listener) (not (slot-value listener 'closed)))
+    (setf (slot-value listener 'closed) t)
+    (%close-pipe-listener listener))
   (unless (slot-value listener 'closed)
     (setf (slot-value listener 'closed) t)
     (let ((poke nil))

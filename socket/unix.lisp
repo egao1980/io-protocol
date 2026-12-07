@@ -75,10 +75,10 @@ character means the abstract namespace (Python's spelling)."
              (sb-ext:octets-to-string (coerce octets '(vector (unsigned-byte 8)))
                                       :external-format :utf-8))))
 
-    (defmethod sb-bsd-sockets:socket-namestring ((socket %win-local-socket))
+    (defmethod sb-bsd-sockets::socket-namestring ((socket %win-local-socket))
       (ignore-errors (sb-bsd-sockets:socket-name socket)))
 
-    (defmethod sb-bsd-sockets:socket-peerstring ((socket %win-local-socket))
+    (defmethod sb-bsd-sockets::socket-peerstring ((socket %win-local-socket))
       (ignore-errors (sb-bsd-sockets:socket-peername socket)))
 
     (sb-alien:define-alien-routine ("GetFileAttributesW" %get-file-attributes)
@@ -127,10 +127,10 @@ character means the abstract namespace (Python's spelling)."
                            :type :stream))
 
   (defun %check-local-name-length (name abstract)
+    (declare (ignorable abstract))
     (let ((max #+win32 107
                #-win32 (- sockint::size-of-sockaddr-un 3))
           (n (length (sb-ext:string-to-octets name :external-format :utf-8))))
-      (declare (ignorable abstract))
       (when (> n max)
         (error 'io-socket-error
                :message (format nil "Unix-domain socket path too long (~d octets, at most ~d): ~s"
@@ -285,11 +285,10 @@ PATH that starts with a NUL character): a name in Linux's abstract namespace.
 CONNECT-TIMEOUT, READ-TIMEOUT, WRITE-TIMEOUT and *IO-DEADLINE* work as in
 SOCKET-CONNECT. A missing path or nobody listening signals IO-SOCKET-ERROR.
 Windows: AF_UNIX (Windows 10 1803 and later)."
+  (declare (ignorable path abstract))
   (check-type connect-timeout (or null (real 0)))
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
-  #-sbcl
-  (declare (ignore path abstract))
   #-sbcl
   (error 'io-protocol:io-unimplemented :message "io-socket Unix-domain sockets need SBCL")
   #+sbcl
@@ -317,10 +316,9 @@ removes the socket file it made.
 
 ABSTRACT (or a PATH that starts with a NUL character): a name in Linux's
 abstract namespace; no file, so no MODE and nothing to remove."
+  (declare (ignorable path unlink-stale abstract))
   (check-type backlog (integer 1))
   (check-type mode (or null (integer 0 #o7777)))
-  #-sbcl
-  (declare (ignore path unlink-stale abstract))
   #-sbcl
   (error 'io-protocol:io-unimplemented :message "io-socket Unix-domain sockets need SBCL")
   #+sbcl
@@ -371,11 +369,15 @@ a TLS-STREAM's raw stream), as the kernel saw it at connect time. → a plist
   macOS    getpeereid + LOCAL_PEERPID   :pid :uid :gid
   BSD      getpeereid                   :uid :gid
   Windows  SIO_AF_UNIX_GETPEERPID       :pid
+  Windows named pipe (PIPE-CONNECT / PIPE-LISTEN): GetNamedPipe*ProcessId :pid
 Signals IO-SOCKET-ERROR when STREAM is not a Unix-domain socket."
   (check-type stream deadline-stream)
   (%check-open stream)
   #-sbcl
   (error 'io-protocol:io-unimplemented :message "peer credentials need SBCL")
+  #+(and sbcl win32)
+  (when (slot-value stream 'pipe)
+    (return-from socket-peer-credentials (list :pid (%pipe-peer-pid stream))))
   #+sbcl
   (let ((fd (deadline-stream-fd stream)))
     (flet ((fail (operation code)

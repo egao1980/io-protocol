@@ -31,6 +31,8 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
    (shut :initform nil)
    ;; Windows: a loopback UDP socket every wait also watches (%MAKE-WAKE)
    (wake :initarg :wake :initform nil)
+   ;; Windows named pipe (pipe.lisp): a %PIPE-IO, or NIL for a socket
+   (pipe :initarg :pipe :initform nil)
    ;; (count): threads now inside a wait on FD; CLOSE lets them leave before
    ;; it frees the descriptor
    (waiters :initform (list 0))
@@ -103,6 +105,10 @@ watched instead)."
 (defun %read-some (s buf start end deadline)
   "→ a count, 0 at EOF (and once the stream is shut down), or :TIMEOUT."
   (declare (type octets buf) (type fixnum start end))
+  #+(and sbcl win32)
+  (when (slot-value s 'pipe)
+    (return-from %read-some
+      (if (slot-value s 'shut) 0 (%pipe-read-some s buf start end deadline))))
   #+sbcl
   (let ((fd (slot-value s 'fd))
         (wake (%wake-fd (slot-value s 'wake))))
@@ -161,6 +167,9 @@ watched instead)."
 (defun %write-some (s buf start end deadline)
   (declare (type octets buf) (type fixnum start end))
   (%check-not-shut s)
+  #+(and sbcl win32)
+  (when (slot-value s 'pipe)
+    (return-from %write-some (%pipe-write-some s buf start end deadline)))
   #+sbcl
   (let ((fd (slot-value s 'fd))
         (wake (%wake-fd (slot-value s 'wake))))
@@ -321,6 +330,13 @@ Each send restarts the write timeout's idle window."
   (with-slots (ibuf ipos iend closed shut) s
     (cond ((< ipos iend) t)
           ((or closed shut) nil)
+          #+(and sbcl win32)
+          ((slot-value s 'pipe)
+           (when (plusp (%pipe-available s))
+             (let ((n (%read-some s ibuf 0 +buffer-size+ nil)))
+               (when (and (integerp n) (plusp n))
+                 (setf ipos 0 iend n)
+                 t))))
           (t
            #+sbcl
            (let ((n (%sys-recv (slot-value s 'fd) ibuf 0 +buffer-size+)))
@@ -350,7 +366,10 @@ IO-SOCKET-ERROR on a closed stream or when the kernel call fails.
   (check-type stream deadline-stream)
   (%check-open stream)
   #+sbcl
-  (let ((kernel (%sys-nread (slot-value stream 'fd))))
+  (let ((kernel #+win32 (if (slot-value stream 'pipe)
+                            (%pipe-available stream)
+                            (%sys-nread (slot-value stream 'fd)))
+                #-win32 (%sys-nread (slot-value stream 'fd))))
     (values (+ (deadline-stream-buffered-input stream) kernel) kernel))
   #-sbcl
   (values (deadline-stream-buffered-input stream) nil))
@@ -367,6 +386,13 @@ the wait at once with T (the next read sees end of file)."
         (let* ((end (%earliest (%idle-end timeout) *io-deadline*))
                (left (and end (max 0d0 (%ticks->seconds (- end (%now)))))))
           (%check-open stream)
+          #+(and sbcl win32)
+          (when (slot-value stream 'pipe)
+            ;; A pipe has no readiness wait: read into the (empty) buffer.
+            (return-from wait-readable
+              (let ((n (%read-some stream (slot-value stream 'ibuf) 0 +buffer-size+ end)))
+                (cond ((eq n :timeout) (or shut nil))
+                      (t (setf ipos 0 iend n) t)))))
           (or (handler-case
                   (progn
                     #+sbcl
@@ -399,7 +425,9 @@ datagram here."
   (check-type stream deadline-stream)
   (unless (slot-value stream 'shut)
     (setf (slot-value stream 'shut) t)
-    (ignore-errors (usocket:socket-shutdown (deadline-stream-socket stream) :io))
+    (if (slot-value stream 'pipe)
+        #+(and sbcl win32) (%pipe-wake stream) #-(and sbcl win32) nil
+        (ignore-errors (usocket:socket-shutdown (deadline-stream-socket stream) :io)))
     #+sbcl
     (%wake (slot-value stream 'wake)))
   nil)
@@ -423,10 +451,14 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
         (setf (slot-value s 'closed) t)
         (deadline-stream-shutdown s)
         (%await-waiters s 1)
+        #+(and sbcl win32)
+        (when (slot-value s 'pipe)
+          (%pipe-close s))
         #+sbcl
-        (unless flushed
+        (unless (or flushed (slot-value s 'pipe))
           (%set-linger-zero (slot-value s 'fd)))
-        (usocket:socket-close (deadline-stream-socket s))
+        (unless (slot-value s 'pipe)
+          (usocket:socket-close (deadline-stream-socket s)))
         #+sbcl
         (%close-wake (slot-value s 'wake))
         (call-next-method))))

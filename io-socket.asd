@@ -14,7 +14,8 @@
                (:file "connect")
                (:file "listen")
                (:file "udp")
-               (:file "unix"))
+               (:file "unix")
+               (:file "pipe"))
   :in-order-to ((test-op (test-op "io-socket/tests"))))
 
 (defsystem "io-socket/tls"
@@ -37,7 +38,8 @@
                (:file "listen-test")
                (:file "tls-eof-test")
                (:file "udp-test")
-               (:file "unix-test"))
+               (:file "unix-test")
+               (:file "pipe-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

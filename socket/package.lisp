@@ -29,6 +29,10 @@
    #:unix-listen
    #:with-unix-listener
    #:socket-peer-credentials
+   ;; Windows named pipes
+   #:pipe-connect
+   #:pipe-listen
+   #:pipe-listener
    #:deadline-stream-buffered-input
    #:deadline-stream-pending-input
    ;; deadlines
