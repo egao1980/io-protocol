@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.9.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.9.1`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
@@ -240,7 +240,7 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 | ABCL *(0.9.0)* | the socket's java.nio channel, non-blocking (`SocketChannel.read` / `write`) | a java.nio `Selector`, in slices of at most 0.2 s |
 | ECL | the descriptor: non-blocking `recv` / `send` (`c-inline`) | `poll(2)` in 0.2 s slices |
 | others | the usocket stream | reads: `usocket:wait-for-input`; **writes are unbounded** |
-| UDP outside SBCL *(0.9.0)* | a usocket datagram socket | `usocket:wait-for-input` in slices of at most 0.1 s (`udp-close` is seen within one) |
+| UDP outside SBCL *(0.9.0)* | a usocket datagram socket (ECL *(0.9.1)*: non-blocking `recvfrom` through `c-inline`) | `usocket:wait-for-input` in slices of at most 0.1 s (`udp-close` is seen within one) |
 
 ### Limits
 
@@ -254,7 +254,7 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 - `io-socket/tls` is SBCL only, and not tested on Windows (cl+ssl's own handshake waits use `wait-until-fd-usable`).
 - UDP outside SBCL *(0.9.0)*: multicast (`udp-join-group`, `udp-leave-group`, `udp-set-multicast`) signals `io-protocol:io-unimplemented`; `reuse-address` is set after bind (usocket binds when it opens), so it does not help a second bind; `udp-connect` on an open socket re-opens it on the same local port, connected (datagrams already queued are dropped); ECL: IPv4 only for UDP and TCP connect (`io-unimplemented` for IPv6). On SBCL a receive on a connected UDP socket outside Linux may take up to 0.5 s to notice `udp-close`.
 - Outside SBCL `deadline-stream-pending-input` has no kernel count: it pulls what is readable into the stream's buffer and returns `(values buffered nil)`.
-- usocket 0.8.9 gaps met on the way (worked around here): ABCL `wait-for-input` with a timeout under 1 ms waits forever; ABCL and ECL have no `:broadcast` socket option and CCL reads it back wrong; ECL's timed `socket-connect` fails with EINVAL, it cannot open an unconnected datagram socket, and its socket streams block on a deaf peer (writes and `close`).
+- usocket 0.8.9 gaps met on the way (worked around here): ABCL `wait-for-input` with a timeout under 1 ms waits forever; ABCL and ECL have no `:broadcast` socket option and CCL reads it back wrong; ECL's timed `socket-connect` fails with EINVAL, it cannot open an unconnected datagram socket, its `socket-receive` leaves the datagram queued (each receive returns the first one again), and its socket streams block on a deaf peer (writes and `close`).
 - Per-call overhead: a byte-at-a-time `read-byte` goes through Gray-stream dispatch (about 3.5× usocket's fd-stream per call on SBCL), which disappears behind syscalls in request/response traffic (1.08×) and is absent from `read-sequence` (bulk ≤ 1×). Run `cl-repo test --system io-socket/bench` for numbers.
 
 ## License

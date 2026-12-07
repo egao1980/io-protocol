@@ -427,6 +427,21 @@ thread while this one waits). The read timeout and *IO-DEADLINE* bound the wait
       (loop
         (when (slot-value socket 'closed)
           (return nil))
+        #+ecl
+        (multiple-value-bind (size host port)
+            (%ecl-recvfrom (%ecl-fd (udp-socket-socket socket)) rbuf)
+          (cond ((null size))
+                ((minusp size)
+                 (if (slot-value socket 'closed)
+                     (return nil)
+                     (error 'io-socket-error :code (- size)
+                                             :message (format nil "UDP receive failed: errno ~a"
+                                                              (- size)))))
+                (t
+                 (let ((count (min size (- end start))))
+                   (replace buffer rbuf :start1 start :end1 (+ start count))
+                   (return (values count host port size))))))
+        #-ecl
         (let ((us (udp-socket-socket socket)))
           (when (handler-case (%wait-input us 0)
                   (error () nil))
