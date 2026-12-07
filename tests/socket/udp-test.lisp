@@ -40,6 +40,15 @@
       (udp-round-trip "::1" 16)
       (skip "no IPv6 loopback on this host")))
 
+(deftest udp-receive-takes-each-datagram-once
+  (with-udp (a :host "127.0.0.1" :read-timeout 2)
+    (with-udp (b :host "127.0.0.1" :read-timeout 2)
+      (let ((sizes '(20 45 300)))
+        (dolist (k sizes)
+          (udp-send b (octets k) :host "127.0.0.1" :port (udp-socket-local-port a)))
+        (ok (equal sizes (loop repeat 3 collect (udp-receive a (octets 1000))))
+            "one datagram per receive, in order")))))
+
 (deftest udp-receive-times-out
   (with-udp (a :host "127.0.0.1" :read-timeout 0.5)
     (multiple-value-bind (r secs) (timed (udp-receive a (octets 10)))

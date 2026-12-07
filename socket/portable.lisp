@@ -23,6 +23,8 @@
             "#include <unistd.h>"
             "#include <errno.h>"
             "#include <poll.h>"
+            "#include <string.h>"
+            "#include <arpa/inet.h>"
             "#include <netinet/in.h>"
             "#include <netinet/tcp.h>")
 
@@ -58,6 +60,28 @@ on input), NIL when it would block, or a negative errno."
   do { r = #4 ? send(#0, b, n, f) : recv(#0, b, n, f); } while (r < 0 && errno == EINTR);
   @(return) = r >= 0 ? r : (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : -1000 - errno; }")))
       (cond ((>= n 0) n)
+            ((= n -1) nil)
+            (t (- (+ n 1000))))))
+
+  (defun %ecl-recvfrom (fd buf)
+    "One non-blocking recvfrom(2) of an IPv4 datagram into BUF. → the size, the
+sender's address octets and port; NIL when nothing is queued; a negative errno.
+(ECL's sb-bsd-sockets SOCKET-RECEIVE leaves the datagram queued.)"
+    (declare (type octets buf))
+    (multiple-value-bind (n a b c d port)
+        (ffi:c-inline (fd buf) (:int :object) (values :long :int :int :int :int :int)
+                      "{ struct sockaddr_in sa; socklen_t sl = sizeof sa; long r;
+  memset(&sa, 0, sizeof sa);
+  do { r = recvfrom(#0, (#1)->vector.self.b8, (#1)->vector.dim, MSG_DONTWAIT,
+                    (struct sockaddr *)&sa, &sl); } while (r < 0 && errno == EINTR);
+  { unsigned char *ip = (unsigned char *)&sa.sin_addr.s_addr;
+    @(return 0) = r >= 0 ? r : (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : -1000 - errno;
+    @(return 1) = ip[0]; @(return 2) = ip[1]; @(return 3) = ip[2]; @(return 4) = ip[3];
+    @(return 5) = ntohs(sa.sin_port); } }")
+      (cond ((>= n 0)
+             (values n (make-array 4 :element-type '(unsigned-byte 8)
+                                     :initial-contents (list a b c d))
+                     port))
             ((= n -1) nil)
             (t (- (+ n 1000))))))
 
