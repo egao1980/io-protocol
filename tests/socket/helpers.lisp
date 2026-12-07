@@ -98,13 +98,16 @@ writes each chunk back, until EOF."
   #-(or sbcl ccl ecl abcl) 0)
 
 (defun test-getuid ()
-  #+sbcl (sb-unix:unix-getuid)
-  #-sbcl (parse-integer (uiop:run-program '("id" "-u") :output :string) :junk-allowed t))
+  #+(and sbcl (not win32)) (sb-unix:unix-getuid)
+  #+win32 nil
+  #-(or sbcl win32) (parse-integer (uiop:run-program '("id" "-u") :output :string)
+                                   :junk-allowed t))
 
 (defun file-mode (path)
   "PATH's st_mode (lstat; type and permission bits)."
-  #+sbcl (nth-value 3 (sb-unix:unix-lstat path))
-  #-sbcl (parse-integer (uiop:run-program (list "stat" #+darwin "-f" #+darwin "%p"
+  #+(and sbcl (not win32)) (nth-value 3 (sb-unix:unix-lstat path))
+  #+win32 (progn path nil)
+  #-(or sbcl win32) (parse-integer (uiop:run-program (list "stat" #+darwin "-f" #+darwin "%p"
                                                 #-darwin "-c" #-darwin "%f" path)
                                           :output :string)
                         :radix #+darwin 8 #-darwin 16 :junk-allowed t))

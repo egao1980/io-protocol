@@ -131,6 +131,8 @@ watched instead)."
   #+abcl
   (when (%java-channel-p (usocket:socket (deadline-stream-socket s)))
     (return-from %read-some (%channel-read-some s buf start end deadline)))
+  #+ecl
+  (return-from %read-some (%ecl-io-some s buf start end deadline nil))
   #-sbcl
   (let* ((sock (deadline-stream-socket s))
          (us (usocket:socket-stream sock))
@@ -163,6 +165,33 @@ watched instead)."
       (error (e)
         (if (slot-value s 'shut) 0 (error e))))))
 
+#+ecl
+(defun %ecl-io-error (s n what)
+  (error 'io-socket-error :stream s :code (- n)
+                          :message (format nil "~a failed: errno ~a" what (- n))))
+
+#+ecl
+(defun %ecl-io-some (s buf start end deadline output)
+  "ECL: one transfer on the descriptor within DEADLINE, in slices so a
+shutdown or close from another thread is seen. → a count (0: end of file, or
+shut down), or :TIMEOUT."
+  (let ((fd (%ecl-fd (deadline-stream-socket s))))
+    (loop
+      (when (slot-value s 'shut)
+        (if output (%check-not-shut s) (return 0)))
+      (let ((n (%ecl-io fd buf start end output)))
+        (cond ((null n))
+              ((minusp n)
+               (if (and (not output) (slot-value s 'shut))
+                   (return 0)
+                   (%ecl-io-error s n (if output "send" "recv"))))
+              ((or (plusp n) (not output)) (return n))))
+      (let ((left (and deadline (%ticks->seconds (- deadline (%now))))))
+        (when (and left (<= left 0))
+          (return :timeout))
+        (%counting-wait (s)
+          (%ecl-poll fd output (if left (min left 0.2) 0.2)))))))
+
 (defun %check-not-shut (s)
   (when (slot-value s 'shut)
     (error 'io-socket-error :stream s :message "stream is shut down")))
@@ -187,6 +216,8 @@ watched instead)."
   #+abcl
   (when (%java-channel-p (usocket:socket (deadline-stream-socket s)))
     (return-from %write-some (%channel-write-some s buf start end deadline)))
+  #+ecl
+  (return-from %write-some (%ecl-io-some s buf start end deadline t))
   #-sbcl
   (let ((us (usocket:socket-stream (deadline-stream-socket s)))
         (left (and deadline (%ticks->seconds (- deadline (%now))))))
@@ -373,6 +404,16 @@ nothing buffered."
                                       (if (plusp iend) iend nil)))
                          (t (incf iend n)))))
         (return-from %pull-available iend))
+      #+ecl
+      (let ((fd (%ecl-fd sock)))
+        (loop while (< iend +buffer-size+)
+              do (let ((n (%ecl-io fd ibuf iend +buffer-size+ nil)))
+                   (cond ((null n) (return))
+                         ((zerop n) (return-from %pull-available
+                                      (if (plusp iend) iend nil)))
+                         ((minusp n) (%ecl-io-error s n "recv"))
+                         (t (incf iend n)))))
+        (return-from %pull-available iend))
       (let ((us (usocket:socket-stream sock)))
         (loop while (and (< iend +buffer-size+) (listen us))
               do (let ((b (read-byte us nil nil)))
@@ -552,6 +593,8 @@ buffered there are not seen)."
                                     :wake (%make-wake)
                                     :read-timeout read-timeout
                                     :write-timeout write-timeout))
+  #+ecl
+  (setf (sb-bsd-sockets:non-blocking-mode (usocket:socket socket)) t)
   #-sbcl
   (make-instance 'deadline-stream :socket #+abcl (%abcl-channel-usocket socket)
                                           #-abcl socket

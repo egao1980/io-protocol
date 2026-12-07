@@ -166,10 +166,29 @@ an octet vector of 4 or 16."
   (defun %wildcard (v6)
     (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
 
+  #+ecl
+  (defun %ecl-udp (local-address local-port remote-address remote-port)
+    ;; usocket 0.8.9 on ECL cannot open a datagram socket without a peer
+    (unless (= 4 (length local-address))
+      (error 'io-protocol:io-unimplemented :message "io-socket IPv6 UDP on ECL"))
+    (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp))
+          (ok nil))
+      (unwind-protect
+           (progn
+             (sb-bsd-sockets:socket-bind sock local-address local-port)
+             (when remote-address
+               (sb-bsd-sockets:socket-connect sock remote-address remote-port))
+             (prog1 (usocket::make-datagram-socket sock :connected-p (and remote-address t))
+               (setf ok t)))
+        (unless ok
+          (ignore-errors (sb-bsd-sockets:socket-close sock))))))
+
   (defun %usocket-udp (local-address local-port remote-address remote-port)
     "A usocket datagram socket bound to LOCAL-ADDRESS:LOCAL-PORT, connected to
 REMOTE-ADDRESS:REMOTE-PORT when given."
     (handler-case
+        #+ecl (%ecl-udp local-address local-port remote-address remote-port)
+        #-ecl
         (usocket:socket-connect remote-address remote-port
                                 :protocol :datagram
                                 :element-type '(unsigned-byte 8)
@@ -520,7 +539,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
 (defun %portable-broadcast (usock)
   (let ((sock (usocket:socket usock)))
     #+ccl (/= 0 (ccl::int-getsockopt (ccl::socket-device sock) +sol-socket+ +so-broadcast+))
-    #+ecl (and (sb-bsd-sockets:sockopt-broadcast sock) t)
+    #+ecl (/= 0 (%ecl-sockopt-int (sb-bsd-sockets:socket-file-descriptor sock)
+                                  +sol-socket+ +so-broadcast+ nil))
     #+abcl (and (java:jcall "getBroadcast" sock) t)
     #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))))
 
@@ -529,7 +549,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
   (let ((sock (usocket:socket usock)))
     #+ccl (ccl::int-setsockopt (ccl::socket-device sock) +sol-socket+ +so-broadcast+
                                (if value 1 0))
-    #+ecl (setf (sb-bsd-sockets:sockopt-broadcast sock) value)
+    #+ecl (%ecl-sockopt-int (sb-bsd-sockets:socket-file-descriptor sock)
+                            +sol-socket+ +so-broadcast+ (if value 1 0))
     #+abcl (java:jcall "setBroadcast" sock (if value java:+true+ java:+false+))
     #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))
     value))

@@ -21,7 +21,102 @@
             "#include <sys/stat.h>"
             "#include <sys/socket.h>"
             "#include <unistd.h>"
-            "#include <errno.h>")
+            "#include <errno.h>"
+            "#include <poll.h>"
+            "#include <netinet/in.h>"
+            "#include <netinet/tcp.h>")
+
+;;; --- ECL: octets straight on the descriptor -----------------------------------------
+;;; usocket's ECL streams block on a deaf peer and on close, and its timed
+;;; connect and unconnected UDP sockets fail: io-socket does these on the fd.
+
+#+ecl
+(progn
+  (defun %ecl-fd (usock)
+    (sb-bsd-sockets:socket-file-descriptor (usocket:socket usock)))
+
+  (defun %ecl-poll (fd output seconds)
+    "Wait at most SECONDS (NIL: no limit) for FD to be readable (or writable,
+OUTPUT true). → true when it is."
+    (let ((ms (if seconds (max 0 (min 2000000000 (ceiling (* seconds 1000)))) -1)))
+      (plusp (ffi:c-inline (fd output ms) (:int :bool :int) :int
+                           "{ struct pollfd p; int r;
+  p.fd = #0; p.events = #1 ? POLLOUT : POLLIN; p.revents = 0;
+  do { r = poll(&p, 1, #2); } while (r < 0 && errno == EINTR);
+  @(return) = r; }"))))
+
+  (defun %ecl-io (fd buf start end output)
+    "One non-blocking recv (send, OUTPUT true) on FD. → the count (0: end of file
+on input), NIL when it would block, or a negative errno."
+    (declare (type octets buf) (type fixnum start end))
+    (let ((n (ffi:c-inline (fd buf start end output) (:int :object :fixnum :fixnum :bool) :long
+                           "{ unsigned char *b = (#1)->vector.self.b8 + #2; size_t n = #3 - #2; long r;
+  int f = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+  f |= MSG_NOSIGNAL;
+#endif
+  do { r = #4 ? send(#0, b, n, f) : recv(#0, b, n, f); } while (r < 0 && errno == EINTR);
+  @(return) = r >= 0 ? r : (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : -1000 - errno; }")))
+      (cond ((>= n 0) n)
+            ((= n -1) nil)
+            (t (- (+ n 1000))))))
+
+  (defun %ecl-sockopt-int (fd level name value)
+    "getsockopt (VALUE NIL) or setsockopt of an int option. → the value."
+    (let ((rv (if value
+                  (ffi:c-inline (fd level name value) (:int :int :int :int) :int
+                                "{ int v = #3; @(return) = setsockopt(#0, #1, #2, &v, sizeof v) < 0 ? -1 : v; }")
+                  (ffi:c-inline (fd level name) (:int :int :int) :int
+                                "{ int v = 0; socklen_t n = sizeof v; @(return) = getsockopt(#0, #1, #2, &v, &n) < 0 ? -1 : v; }"))))
+      (when (minusp rv)
+        (error 'io-socket-error :message "a socket option call failed"))
+      rv))
+
+  (defun %ecl-so-error (fd)
+    (ffi:c-inline (fd) (:int) :int "{ int v = 0; socklen_t n = sizeof v;
+  @(return) = getsockopt(#0, SOL_SOCKET, SO_ERROR, &v, &n) < 0 ? errno : v; }"))
+
+  (defun %ecl-einprogress-p (e)
+    (member (ignore-errors (sb-bsd-sockets::socket-error-errno e))
+            '(#+linux 115 #-linux 36 #+linux 11 #-linux 35 4)))
+
+  (defun %ecl-connect (address port seconds nodelay)
+    "TCP connect to the IPv4 ADDRESS within SECONDS (NIL: no limit). → a
+usocket:stream-usocket, or NIL when the time ran out."
+    (unless (= 4 (length address))
+      (error 'io-protocol:io-unimplemented :message "io-socket IPv6 connect on ECL"))
+    (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+          (ok nil))
+      (unwind-protect
+           (let ((fd (sb-bsd-sockets:socket-file-descriptor sock)))
+             (when nodelay
+               (ffi:c-inline (fd) (:int) :void
+                             "{ int v = 1; setsockopt(#0, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v); }"))
+             (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+             (handler-case (sb-bsd-sockets:socket-connect sock address port)
+               (sb-bsd-sockets:socket-error (e)
+                 (unless (%ecl-einprogress-p e)
+                   (error 'io-socket-error
+                          :code (ignore-errors (sb-bsd-sockets::socket-error-errno e))
+                          :cause e
+                          :message (format nil "connect to ~a:~a failed: ~a" address port e)))
+                 (unless (%ecl-poll fd t seconds)
+                   (return-from %ecl-connect nil))))
+             (let ((err (%ecl-so-error fd)))
+               (unless (zerop err)
+                 (error 'io-socket-error
+                        :code err
+                        :message (format nil "connect to ~a:~a failed: errno ~a"
+                                         address port err))))
+             (setf (sb-bsd-sockets:non-blocking-mode sock) nil)
+             (prog1 (usocket::make-stream-socket
+                     :socket sock
+                     :stream (sb-bsd-sockets:socket-make-stream
+                              sock :input t :output t :buffering :full
+                                   :element-type '(unsigned-byte 8)))
+               (setf ok t)))
+        (unless ok
+          (ignore-errors (sb-bsd-sockets:socket-close sock)))))))
 
 ;;; --- waits ---------------------------------------------------------------------
 
@@ -61,6 +156,8 @@ a connection to accept. → true when it has."
   #+abcl
   (when (and seconds (< seconds 0.001))
     (setf seconds 0.001))
+  #+ecl
+  (return-from %wait-input (%ecl-poll (%ecl-fd usock) nil seconds))
   (and (usocket:wait-for-input usock :timeout seconds :ready-only t) t))
 
 ;;; --- ABCL: octets through a non-blocking SocketChannel ------------------------------

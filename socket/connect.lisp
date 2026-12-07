@@ -65,6 +65,14 @@ Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
         (list literal)
         (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host))))))
 
+#+ecl
+(defun %ecl-connect-host (host port seconds nodelay)
+  "ECL: connect to the first IPv4 address of HOST. → a usocket, NIL on timeout."
+  (let ((address (find 4 (%resolve host) :key #'length)))
+    (unless address
+      (error 'io-socket-error :message (format nil "~a has no IPv4 address" host)))
+    (%ecl-connect address port seconds nodelay)))
+
 #+sbcl
 (defun %start-connect (address port nodelay)
   "Start a non-blocking connect to ADDRESS. → (values socket connectedp), or
@@ -162,13 +170,15 @@ bounds every wait. NODELAY disables Nagle's algorithm."
         (if (and left (<= left 0))
             (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
             (handler-case
-                (return
-                  (wrap-socket (usocket:socket-connect host port
-                                                       :element-type '(unsigned-byte 8)
-                                                       :timeout left
-                                                       :nodelay nodelay)
-                               :read-timeout read-timeout
-                               :write-timeout write-timeout))
+                (let ((us #+ecl (%ecl-connect-host host port left nodelay)
+                          #-ecl (usocket:socket-connect host port
+                                                        :element-type '(unsigned-byte 8)
+                                                        :timeout left
+                                                        :nodelay nodelay)))
+                  (if us
+                      (return (wrap-socket us :read-timeout read-timeout
+                                              :write-timeout write-timeout))
+                      (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))))
               (usocket:timeout-error ()
                 (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
               ((or usocket:socket-error usocket:ns-error) (e)

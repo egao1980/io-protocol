@@ -183,7 +183,11 @@
 
 (deftest unix-abstract-namespace
   #-linux (skip "abstract names: Linux only")
-  #+linux
+  #+(and linux (not sbcl))
+  (ok (signals (unix-listen "io-socket-test-abstract" :abstract t)
+          'io-protocol:io-unimplemented)
+      "abstract names need SBCL")
+  #+(and linux sbcl)
   (let ((name (format nil "io-socket-test-~d" (test-getpid))))
     (with-unix-test-listener (l name :abstract t)
       (ok (not (path-exists-p name)) "no file")
