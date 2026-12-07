@@ -7,7 +7,7 @@
 (defvar *pipe-counter* 0)
 
 (defun pipe-temp-name ()
-  (format nil "io-socket-test-~d-~d" #+sbcl (sb-unix:unix-getpid) #-sbcl 0
+  (format nil "io-socket-test-~d-~d" (test-getpid)
           (incf *pipe-counter*)))
 
 (defmacro windows-only (&body body)
@@ -47,11 +47,11 @@
           (unwind-protect
                (progn
                  (ok (eql 7 (read-byte s)))
-                 (ok (eql (sb-unix:unix-getpid) (getf (socket-peer-credentials s) :pid))
+                 (ok (eql (test-getpid) (getf (socket-peer-credentials s) :pid))
                      "client pid")
                  (write-byte 9 s)
                  (force-output s)
-                 (ok (equal (list 9 (sb-unix:unix-getpid)) (join-within client 5))
+                 (ok (equal (list 9 (test-getpid)) (join-within client 5))
                      "client got the reply and the server pid"))
             (close s :abort t)))))))
 

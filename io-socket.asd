@@ -1,9 +1,9 @@
 (defsystem "io-socket"
-  :version "0.8.1"
+  :version "0.9.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "egao1980"
   :license "MIT"
-  :depends-on ("io-protocol" "usocket" "trivial-gray-streams")
+  :depends-on ("io-protocol" "usocket" "trivial-gray-streams" "babel")
   :serial t
   :pathname "socket"
   :components ((:file "package")
@@ -13,6 +13,7 @@
                (:file "stream")
                (:file "connect")
                (:file "listen")
+               (:file "portable")
                (:file "udp")
                (:file "unix")
                (:file "pipe"))
@@ -25,18 +26,20 @@
   :components ((:file "tls")))
 
 (defsystem "io-socket/tests"
-  :depends-on ("io-socket" "io-socket/tls" "rove" "bordeaux-threads" "cl-stack-ssl")
+  ;; io-socket/tls and its tests are SBCL only (README, Limits)
+  :depends-on ("io-socket" (:feature :sbcl "io-socket/tls") "rove" "bordeaux-threads"
+                           (:feature :sbcl "cl-stack-ssl"))
   :pathname "tests/socket"
   :serial t
   :components ((:file "package")
                (:file "helpers")
                (:file "socket-test")
-               (:file "tls-test")
-               (:file "tls-stress-test")
+               (:file "tls-test" :if-feature :sbcl)
+               (:file "tls-stress-test" :if-feature :sbcl)
                (:file "connect-stress-test")
                (:file "deadline-test")
                (:file "listen-test")
-               (:file "tls-eof-test")
+               (:file "tls-eof-test" :if-feature :sbcl)
                (:file "udp-test")
                (:file "unix-test")
                (:file "pipe-test"))

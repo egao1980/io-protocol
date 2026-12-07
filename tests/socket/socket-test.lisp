@@ -317,7 +317,8 @@ instant) or LIMIT seconds pass. → the last count."
       (with-stream (s port :read-timeout 5)
         (ok (= 0 (deadline-stream-buffered-input s)) "nothing buffered before a read")
         (ok (= 20000 (pending-reaches s 20000)) "the kernel holds all 20000 octets")
-        (ok (= 0 (deadline-stream-buffered-input s)) "still nothing buffered")
+        ;; outside SBCL there is no kernel count: PENDING-INPUT pulls into the buffer
+        #+sbcl (ok (= 0 (deadline-stream-buffered-input s)) "still nothing buffered")
         ;; a read pulls what the kernel has into the buffer
         (ok (= 7 (read-byte s)))
         (let ((buffered (deadline-stream-buffered-input s)))

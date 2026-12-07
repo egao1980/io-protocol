@@ -1,7 +1,9 @@
 (in-package #:io-socket)
 
 ;;;; UDP-SOCKET (io-protocol#20): datagrams with the same deadlines and
-;;;; conditions as DEADLINE-STREAM. SBCL only for now (README, Limits).
+;;;; conditions as DEADLINE-STREAM. SBCL: sb-bsd-sockets plus recvfrom() and
+;;;; setsockopt() through sb-alien. CCL, ECL, ABCL (io-protocol#34): a usocket
+;;;; datagram socket, waits through USOCKET:WAIT-FOR-INPUT in short slices.
 ;;;;
 ;;;; Every receive goes into a 64 KiB buffer of the socket's own (the largest
 ;;;; UDP payload fits), so the datagram's full size is known on every OS and a
@@ -19,7 +21,12 @@
 (defclass udp-socket ()
   ((socket :initarg :socket :reader udp-socket-socket
            :documentation "The SB-BSD-SOCKETS datagram socket.")
-   (fd :initarg :fd :reader udp-socket-fd)
+   (fd :initarg :fd :initform nil :reader udp-socket-fd
+       :documentation "The OS descriptor (SBCL), or NIL.")
+   (family :initarg :family :initform :ipv4
+           :documentation ":IPV4 or :IPV6.")
+   ;; other Lisps: the local address and port, for UDP-CONNECT's re-open
+   (local :initarg :local :initform nil)
    (read-timeout :initarg :read-timeout :initform nil :accessor udp-socket-read-timeout)
    (write-timeout :initarg :write-timeout :initform nil :accessor udp-socket-write-timeout)
    (connected :initform nil :reader udp-socket-connected-p)
@@ -45,8 +52,24 @@
   (when (slot-value s 'closed)
     (error 'io-socket-error :message "UDP socket is closed")))
 
-(defun %unsupported-udp ()
-  (error 'io-protocol:io-unimplemented :message "io-socket UDP needs SBCL"))
+(defun %unsupported-udp (&optional (what "this UDP option"))
+  (error 'io-protocol:io-unimplemented
+         :message (format nil "io-socket: ~a needs SBCL" what)))
+
+(defun %v6-socket-p (s)
+  (eq (slot-value s 'family) :ipv6))
+
+;; The largest UDP payload: IPv4 65507, IPv6 65527 (no jumbograms). A larger
+;; send fails with EMSGSIZE; other Lisps check it here, so the code is the same.
+(defconstant +emsgsize+ #+linux 90 #+win32 10040 #-(or linux win32) 40)
+
+(defun %check-datagram-size (s n)
+  (let ((max (if (%v6-socket-p s) 65527 65507)))
+    (when (> n max)
+      (error 'io-socket-error
+             :code +emsgsize+
+             :message (format nil "UDP send of ~d octets failed: message too long (at most ~d)"
+                              n max)))))
 
 #+sbcl
 (defun %udp-errno (e)
@@ -104,10 +127,9 @@ IPv4 address at 4, the IPv6 address at 8, on every OS."
             ((%udp-retry-errno-p code connected) nil)
             (t (%socket-error :recvfrom code))))))
 
-#+sbcl
 (defun %udp-address (s host)
   "HOST resolved to an address of S's family (an IPv4 socket cannot send to IPv6)."
-  (let* ((v6 (typep (udp-socket-socket s) 'sb-bsd-sockets:inet6-socket))
+  (let* ((v6 (%v6-socket-p s))
          (addresses (handler-case (%resolve host)
                       ((or usocket:socket-error usocket:ns-error) (e)
                         (error 'io-socket-error :cause e
@@ -117,15 +139,46 @@ IPv4 address at 4, the IPv6 address at 8, on every OS."
         (error 'io-socket-error
                :message (format nil "~a has no ~:[IPv4~;IPv6~] address for this socket" host v6)))))
 
+(defun %octets-host (address)
+  "ADDRESS (a usocket host: octet vector, or an integer on some backends) as
+an octet vector of 4 or 16."
+  (etypecase address
+    (vector (coerce address '(simple-array (unsigned-byte 8) (*))))
+    (integer (let ((v (make-array 4 :element-type '(unsigned-byte 8))))
+               (dotimes (i 4 v)
+                 (setf (aref v i) (ldb (byte 8 (* 8 (- 3 i))) address)))))))
+
 (defun udp-socket-local-host (socket)
   "The local address, an octet vector (4 or 16)."
   #+sbcl (values (sb-bsd-sockets:socket-name (udp-socket-socket socket)))
-  #-sbcl (progn socket (%unsupported-udp)))
+  #-sbcl (%octets-host (usocket:get-local-address (udp-socket-socket socket))))
 
 (defun udp-socket-local-port (socket)
   "The local port."
   #+sbcl (nth-value 1 (sb-bsd-sockets:socket-name (udp-socket-socket socket)))
-  #-sbcl (progn socket (%unsupported-udp)))
+  #-sbcl (usocket:get-local-port (udp-socket-socket socket)))
+
+#-sbcl
+(progn
+  (defun %udp-fail (what e)
+    (error 'io-socket-error :cause e :message (format nil "~a: ~a" what e)))
+
+  (defun %wildcard (v6)
+    (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
+
+  (defun %usocket-udp (local-address local-port remote-address remote-port)
+    "A usocket datagram socket bound to LOCAL-ADDRESS:LOCAL-PORT, connected to
+REMOTE-ADDRESS:REMOTE-PORT when given."
+    (handler-case
+        (usocket:socket-connect remote-address remote-port
+                                :protocol :datagram
+                                :element-type '(unsigned-byte 8)
+                                :local-host local-address
+                                :local-port local-port)
+      (error (e)
+        (%udp-fail (format nil "UDP bind to ~a:~a~@[ / connect to ~a~]~@[:~a~] failed"
+                           local-address local-port remote-address remote-port)
+                   e)))))
 
 (defun udp-open (&key host (port 0) connect-host connect-port family
                       reuse-address broadcast read-timeout write-timeout)
@@ -142,7 +195,40 @@ signals IO-SOCKET-ERROR."
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
   #-sbcl
-  (progn host connect-host connect-port reuse-address broadcast (%unsupported-udp))
+  (let* ((address (cond (host (first (handler-case (%resolve host)
+                                       ((or usocket:socket-error usocket:ns-error) (e)
+                                         (%udp-fail (format nil "cannot resolve ~a" host) e)))))
+                        ((or (eq family :ipv6)
+                             (and (null family) connect-host
+                                  (= 16 (length (first (%resolve connect-host))))))
+                         (%wildcard t))
+                        (t (%wildcard nil))))
+         (v6 (= 16 (length address)))
+         (remote (and connect-host
+                      (let ((r (find (if v6 16 4) (%resolve connect-host) :key #'length)))
+                        (or r (error 'io-socket-error
+                                     :message (format nil "~a has no ~:[IPv4~;IPv6~] address"
+                                                      connect-host v6))))))
+         (us (%usocket-udp address port remote (and remote connect-port)))
+         (ok nil))
+    (unwind-protect
+         (let ((s (make-instance 'udp-socket
+                                 :socket us
+                                 :family (if v6 :ipv6 :ipv4)
+                                 :local (cons address port)
+                                 :read-timeout read-timeout
+                                 :write-timeout write-timeout)))
+           ;; usocket binds in SOCKET-CONNECT: SO_REUSEADDR only after bind here
+           (when reuse-address
+             (ignore-errors (setf (usocket:socket-option us :reuse-address) t)))
+           (when broadcast
+             (setf (udp-broadcast s) t))
+           (when remote
+             (setf (slot-value s 'connected) t))
+           (setf ok t)
+           s)
+      (unless ok
+        (ignore-errors (usocket:socket-close us)))))
   #+sbcl
   (let* ((address (cond (host (first (handler-case (%resolve host)
                                        ((or usocket:socket-error usocket:ns-error) (e)
@@ -171,6 +257,7 @@ signals IO-SOCKET-ERROR."
                         (setf (sb-bsd-sockets:non-blocking-mode sock) t)
                         (make-instance 'udp-socket
                                        :socket sock
+                                       :family (if (= 16 (length address)) :ipv6 :ipv4)
                                        :fd (sb-bsd-sockets:socket-file-descriptor sock)
                                        :read-timeout read-timeout
                                        :write-timeout write-timeout))
@@ -191,7 +278,17 @@ signals IO-SOCKET-ERROR."
 peer's datagrams are received. → SOCKET."
   (check-type port (integer 1 65535))
   (%udp-check-open socket)
-  #-sbcl (progn host (%unsupported-udp))
+  #-sbcl
+  (let* ((remote (%udp-address socket host))
+         (old (udp-socket-socket socket))
+         ;; usocket cannot connect a bound datagram socket: open a new one on
+         ;; the same local address and port, connected (queued datagrams are lost)
+         (local-host (car (slot-value socket 'local)))
+         (local-port (udp-socket-local-port socket)))
+    (usocket:socket-close old)
+    (setf (slot-value socket 'socket) (%usocket-udp local-host local-port remote port)
+          (slot-value socket 'connected) t)
+    socket)
   #+sbcl
   (handler-case
       (progn
@@ -204,7 +301,9 @@ peer's datagrams are received. → SOCKET."
                               :message (format nil "UDP connect to ~a:~a failed: ~a"
                                                host port e)))))
 
-#+sbcl
+(defconstant +udp-portable-slice+ 0.1d0
+  "Other Lisps: longest single wait, so UDP-CLOSE is seen within 0.1 s.")
+
 (defun %udp-wait (s direction idle-end class timeout)
   "Wait for S's descriptor once, at most until IDLE-END / *IO-DEADLINE* and at
 most +UDP-SLICE+. → the idle end to keep waiting for (after a timeout's
@@ -215,8 +314,19 @@ EXTEND-DEADLINE restart)."
         (%timed-out nil class timeout idle-end)
         (progn
           (%counting-wait (s)
+            #+sbcl
             (%sys-wait (udp-socket-fd s) direction
-                       (if left (min left +udp-slice+) +udp-slice+)))
+                       (if left (min left +udp-slice+) +udp-slice+))
+            #-sbcl
+            (let ((slice (if left (min left +udp-portable-slice+) +udp-portable-slice+)))
+              (if (eq direction :input)
+                  (unless (slot-value s 'closed)
+                    (handler-case
+                        (%wait-input (udp-socket-socket s) slice)
+                      (error (e)
+                        (unless (slot-value s 'closed)
+                          (%udp-fail "UDP wait failed" e)))))
+                  (sleep slice))))
           idle-end))))
 
 (defun udp-send (socket buffer &key host port (start 0) end)
@@ -226,7 +336,28 @@ kernel's send buffer is full, bounded by the write timeout and *IO-DEADLINE*
 (IO-WRITE-TIMEOUT with EXTEND-DEADLINE). A datagram too large for the path, a
 closed socket or a refused peer signal IO-SOCKET-ERROR."
   (%udp-check-open socket)
-  #-sbcl (progn buffer host port start end (%unsupported-udp))
+  #-sbcl
+  (let* ((end (or end (length buffer)))
+         (data (if (and (typep buffer 'octets) (zerop start) (= end (length buffer)))
+                   buffer
+                   (coerce (subseq buffer start end) 'octets)))
+         (connected (slot-value socket 'connected))
+         (address (cond (host (check-type port (integer 1 65535))
+                              (%udp-address socket host))
+                        (connected nil)
+                        (t (error 'io-socket-error
+                                  :message "UDP-SEND: no HOST and PORT on an unconnected socket")))))
+    (%check-datagram-size socket (length data))
+    (handler-case
+        (if address
+            (usocket:socket-send (udp-socket-socket socket) data (length data)
+                                 :host address :port port)
+            (usocket:socket-send (udp-socket-socket socket) data (length data)))
+      (error (e)
+        (if (slot-value socket 'closed)
+            (error 'io-socket-error :cause e :message "UDP socket is closed")
+            (%udp-fail (format nil "UDP send of ~d octets failed" (length data)) e))))
+    (length data))
   #+sbcl
   (let* ((end (or end (length buffer)))
          (data (if (and (typep buffer 'octets) (zerop start) (= end (length buffer)))
@@ -240,6 +371,7 @@ closed socket or a refused peer signal IO-SOCKET-ERROR."
                                   :message "UDP-SEND: no HOST and PORT on an unconnected socket"))))
          (timeout (udp-socket-write-timeout socket))
          (idle-end (%idle-end timeout)))
+    (%check-datagram-size socket (length data))
     (loop
       (%udp-check-open socket)
       (let ((n (handler-case
@@ -269,7 +401,29 @@ thread while this one waits). The read timeout and *IO-DEADLINE* bound the wait
   (let ((end (or end (length buffer))))
     (when (slot-value socket 'closed)
       (return-from udp-receive nil))
-    #-sbcl (progn start end (%unsupported-udp))
+    #-sbcl
+    (let* ((rbuf (slot-value socket 'rbuf))
+           (timeout (udp-socket-read-timeout socket))
+           (idle-end (%idle-end timeout)))
+      (loop
+        (when (slot-value socket 'closed)
+          (return nil))
+        (let ((us (udp-socket-socket socket)))
+          (when (handler-case (%wait-input us 0)
+                  (error () nil))
+            (multiple-value-bind (buf size host port)
+                (handler-case (usocket:socket-receive us rbuf (length rbuf))
+                  (error (e)
+                    (if (slot-value socket 'closed)
+                        (return nil)
+                        (%udp-fail "UDP receive failed" e))))
+              (declare (ignore buf))
+              (when (slot-value socket 'closed)
+                (return nil))
+              (let ((count (min size (- end start))))
+                (replace buffer rbuf :start1 start :end1 (+ start count))
+                (return (values count (%octets-host host) port size))))))
+        (setf idle-end (%udp-wait socket :input idle-end 'io-read-timeout timeout))))
     #+sbcl
     (let* ((rbuf (slot-value socket 'rbuf))
            (connected (slot-value socket (quote connected)))
@@ -329,7 +483,12 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
              (unless (slot-value socket 'connected)
                (%udp-poke socket))
              (%await-waiters socket 1))
-        (sb-bsd-sockets:socket-close sock))))
+        (sb-bsd-sockets:socket-close sock)))
+    #-sbcl
+    (progn
+      ;; waiters leave within one 0.1 s slice; then free the descriptor
+      (%await-waiters socket 1)
+      (ignore-errors (usocket:socket-close (udp-socket-socket socket)))))
   t)
 
 (defmacro with-udp-socket ((var &rest keys) &body body)
@@ -343,12 +502,37 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
 (defun udp-broadcast (socket)
   "True when SO_BROADCAST is set (SETF-able)."
   #+sbcl (sb-bsd-sockets:sockopt-broadcast (udp-socket-socket socket))
-  #-sbcl (progn socket (%unsupported-udp)))
+  #-sbcl (%portable-broadcast (udp-socket-socket socket)))
 
 (defun (setf udp-broadcast) (value socket)
   (%udp-check-open socket)
   #+sbcl (setf (sb-bsd-sockets:sockopt-broadcast (udp-socket-socket socket)) (and value t))
-  #-sbcl (progn value (%unsupported-udp)))
+  #-sbcl (progn
+           (handler-case (setf (%portable-broadcast (udp-socket-socket socket)) (and value t))
+             (error (e) (%udp-fail "SO_BROADCAST" e)))
+           value))
+
+;; usocket 0.8.9 leaves SO_BROADCAST out on ABCL and ECL, and reads it back
+;; wrong on CCL (int->bool of the raw option value, #x20 on macOS)
+(defconstant +so-broadcast+ #+linux 6 #-linux #x20)
+
+#-sbcl
+(defun %portable-broadcast (usock)
+  (let ((sock (usocket:socket usock)))
+    #+ccl (/= 0 (ccl::int-getsockopt (ccl::socket-device sock) +sol-socket+ +so-broadcast+))
+    #+ecl (and (sb-bsd-sockets:sockopt-broadcast sock) t)
+    #+abcl (and (java:jcall "getBroadcast" sock) t)
+    #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))))
+
+#-sbcl
+(defun (setf %portable-broadcast) (value usock)
+  (let ((sock (usocket:socket usock)))
+    #+ccl (ccl::int-setsockopt (ccl::socket-device sock) +sol-socket+ +so-broadcast+
+                               (if value 1 0))
+    #+ecl (setf (sb-bsd-sockets:sockopt-broadcast sock) value)
+    #+abcl (java:jcall "setBroadcast" sock (if value java:+true+ java:+false+))
+    #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))
+    value))
 
 ;; IPPROTO_IP / IPPROTO_IPV6 option names: Linux, then BSD/macOS and Windows.
 (defconstant +ipproto-ip+ 0)
@@ -393,10 +577,6 @@ IO-SOCKET-ERROR."
             (ldb (byte 8 (* 8 i)) n)))))
 
 #+sbcl
-(defun %v6-socket-p (s)
-  (typep (udp-socket-socket s) 'sb-bsd-sockets:inet6-socket))
-
-#+sbcl
 (defun %v4-literal (host what)
   (let ((a (find 4 (%resolve host) :key #'length)))
     (or a (error 'io-socket-error :message (format nil "~a: ~a is not an IPv4 address" what host)))))
@@ -426,19 +606,19 @@ IO-SOCKET-ERROR."
 interface (default: the kernel's choice). IPv6: INTERFACE is the interface
 index (0: the kernel's choice). → NIL; failure signals IO-SOCKET-ERROR."
   #+sbcl (%membership socket group interface t)
-  #-sbcl (progn socket group interface (%unsupported-udp)))
+  #-sbcl (progn socket group interface (%unsupported-udp "UDP multicast")))
 
 (defun udp-leave-group (socket group &key interface)
   "Leave multicast GROUP (the same INTERFACE as UDP-JOIN-GROUP). → NIL."
   #+sbcl (%membership socket group interface nil)
-  #-sbcl (progn socket group interface (%unsupported-udp)))
+  #-sbcl (progn socket group interface (%unsupported-udp "UDP multicast")))
 
 (defun udp-set-multicast (socket &key (loop nil loop-p) ttl interface)
   "Set SOCKET's outgoing multicast options. LOOP: deliver our own group
 datagrams to local members too. TTL: hop limit (IPv4 TTL, IPv6 hops).
 INTERFACE: the outgoing interface (IPv4 local address, IPv6 index). → NIL."
   (%udp-check-open socket)
-  #-sbcl (progn loop loop-p ttl interface (%unsupported-udp))
+  #-sbcl (progn loop loop-p ttl interface (%unsupported-udp "UDP multicast"))
   #+sbcl
   (let ((v6 (%v6-socket-p socket)))
     (when interface

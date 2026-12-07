@@ -128,6 +128,9 @@ watched instead)."
           (when (and left (<= left 0))
             (return :timeout))
           (%counting-wait (s) (%sys-wait fd :input left wake))))))
+  #+abcl
+  (when (%java-channel-p (usocket:socket (deadline-stream-socket s)))
+    (return-from %read-some (%channel-read-some s buf start end deadline)))
   #-sbcl
   (let* ((sock (deadline-stream-socket s))
          (us (usocket:socket-stream sock))
@@ -139,7 +142,7 @@ watched instead)."
     #+ccl
     (setf (ccl:stream-input-timeout us) left)
     #-ccl
-    (when (and left (not (usocket:wait-for-input sock :timeout left :ready-only t)))
+    (when (and left (not (%wait-input sock left)))
       (return-from %read-some :timeout))
     (handler-case
         (let ((b (read-byte us nil nil)))
@@ -181,6 +184,9 @@ watched instead)."
           (return :timeout))
         (%counting-wait (s) (%sys-wait fd :output left wake))
         (%check-not-shut s))))
+  #+abcl
+  (when (%java-channel-p (usocket:socket (deadline-stream-socket s)))
+    (return-from %write-some (%channel-write-some s buf start end deadline)))
   #-sbcl
   (let ((us (usocket:socket-stream (deadline-stream-socket s)))
         (left (and deadline (%ticks->seconds (- deadline (%now))))))
@@ -344,7 +350,38 @@ Each send restarts the write timeout's idle window."
                (setf ipos 0 iend n)
                t))
            #-sbcl
-           (listen (usocket:socket-stream (deadline-stream-socket s)))))))
+           (let ((n (%pull-available s)))
+             (and n (plusp n)))))))
+
+#-sbcl
+(defun %pull-available (s)
+  "Other Lisps: move what can be read without waiting into S's input buffer
+(compacting it first). → octets buffered now, or NIL at end of file with
+nothing buffered."
+  (with-slots (ibuf ipos iend) s
+    (declare (type octets ibuf) (type fixnum ipos iend))
+    (when (plusp ipos)
+      (replace ibuf ibuf :start2 ipos :end2 iend)
+      (setf iend (- iend ipos) ipos 0))
+    (let ((sock (deadline-stream-socket s)))
+      #+abcl
+      (when (%java-channel-p (usocket:socket sock))
+        (loop while (< iend +buffer-size+)
+              do (let ((n (%channel-read (usocket:socket sock) ibuf iend +buffer-size+)))
+                   (cond ((null n) (return))
+                         ((zerop n) (return-from %pull-available
+                                      (if (plusp iend) iend nil)))
+                         (t (incf iend n)))))
+        (return-from %pull-available iend))
+      (let ((us (usocket:socket-stream sock)))
+        (loop while (and (< iend +buffer-size+) (listen us))
+              do (let ((b (read-byte us nil nil)))
+                   ;; LISTEN is true at end of file on some Lisps
+                   (unless b
+                     (return-from %pull-available (if (plusp iend) iend nil)))
+                   (setf (aref ibuf iend) b)
+                   (incf iend)))
+        iend))))
 
 (defun deadline-stream-buffered-input (stream)
   "Octets STREAM has read from its socket into its input buffer and not yet
@@ -372,7 +409,10 @@ IO-SOCKET-ERROR on a closed stream or when the kernel call fails.
                 #-win32 (%sys-nread (slot-value stream 'fd))))
     (values (+ (deadline-stream-buffered-input stream) kernel) kernel))
   #-sbcl
-  (values (deadline-stream-buffered-input stream) nil))
+  (progn
+    ;; no kernel count here: pull what is readable now into the buffer
+    (ignore-errors (%pull-available stream))
+    (values (deadline-stream-buffered-input stream) nil)))
 
 (defun wait-readable (stream &key timeout)
   "Wait until STREAM has an octet (or EOF) to read, at most TIMEOUT seconds and
@@ -404,9 +444,7 @@ the wait at once with T (the next read sees end of file)."
                                                         (and left (round (* 1000 left))))
                                t)))
                     #-(or sbcl ccl)
-                    (and (usocket:wait-for-input (deadline-stream-socket stream)
-                                                 :timeout left :ready-only t)
-                         t))
+                    (%wait-input (deadline-stream-socket stream) left))
                 (error (e)
                   (if shut t (error e))))
               shut)))))
@@ -427,7 +465,7 @@ datagram here."
     (setf (slot-value stream 'shut) t)
     (if (slot-value stream 'pipe)
         #+(and sbcl win32) (%pipe-wake stream) #-(and sbcl win32) nil
-        (ignore-errors (usocket:socket-shutdown (deadline-stream-socket stream) :io)))
+        (ignore-errors (%usocket-shutdown (deadline-stream-socket stream))))
     #+sbcl
     (%wake (slot-value stream 'wake)))
   nil)
@@ -457,12 +495,46 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
         #+sbcl
         (unless (or flushed (slot-value s 'pipe))
           (%set-linger-zero (slot-value s 'fd)))
-        (unless (slot-value s 'pipe)
-          (usocket:socket-close (deadline-stream-socket s)))
-        #+sbcl
-        (%close-wake (slot-value s 'wake))
-        (call-next-method))))
+        (unwind-protect
+             (unless (slot-value s 'pipe)
+               #+sbcl (usocket:socket-close (deadline-stream-socket s))
+               ;; other Lisps: the usocket stream may still hold unsent octets
+               ;; (a timed-out flush); drop them, never wait
+               #-sbcl (%usocket-close (deadline-stream-socket s) (not flushed)))
+          #+sbcl
+          (%close-wake (slot-value s 'wake))
+          (call-next-method)))))
   t)
+
+#+ccl
+(defmethod open-stream-p ((s deadline-stream))
+  ;; CCL's own method does not see a Gray stream's CLOSE
+  (not (slot-value s 'closed)))
+
+(defun %usocket-shutdown (usock)
+  "shutdown(2) both ways on USOCK."
+  #+abcl
+  (let ((ch (usocket:socket usock)))
+    (when (%java-channel-p ch)
+      (ignore-errors (java:jcall "shutdownInput" ch))
+      (ignore-errors (java:jcall "shutdownOutput" ch))
+      (return-from %usocket-shutdown nil)))
+  (usocket:socket-shutdown usock :io))
+
+(defun %usocket-close (usock &optional abort)
+  "Close USOCK (a stream or server usocket). ABORT: drop unsent output."
+  (declare (ignorable abort))
+  #+abcl
+  (let ((ch (usocket:socket usock)))
+    (when (%java-channel-p ch)
+      (java:jcall "close" ch)
+      (return-from %usocket-close nil)))
+  #-sbcl
+  (when (and abort (typep usock 'usocket:stream-usocket))
+    (ignore-errors (close (usocket:socket-stream usock) :abort t)))
+  (handler-case (usocket:socket-close usock)
+    (error (e)
+      (unless abort (error e)))))
 
 (defun wrap-socket (socket &key read-timeout write-timeout)
   "Wrap the connected usocket:stream-usocket SOCKET in a DEADLINE-STREAM. The
@@ -481,6 +553,7 @@ buffered there are not seen)."
                                     :read-timeout read-timeout
                                     :write-timeout write-timeout))
   #-sbcl
-  (make-instance 'deadline-stream :socket socket
+  (make-instance 'deadline-stream :socket #+abcl (%abcl-channel-usocket socket)
+                                          #-abcl socket
                                   :read-timeout read-timeout
                                   :write-timeout write-timeout))

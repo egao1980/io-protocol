@@ -12,12 +12,17 @@
   (let ((dir #+win32 (or (sb-ext:posix-getenv "TEMP") "C:\\Windows\\Temp")
              #-win32 "/tmp"))
     (format nil "~a~aios-~d-~d.sock" dir #+win32 "\\" #-win32 "/"
-            #+sbcl (sb-unix:unix-getpid) #-sbcl 0
+            (test-getpid)
             (incf *unix-counter*))))
 
 (defun path-exists-p (path)
   "True when something is at PATH (a socket file included)."
-  #-win32 (and (sb-unix:unix-lstat path) t)
+  #+(and sbcl (not win32)) (and (sb-unix:unix-lstat path) t)
+  #-(or sbcl win32) (and (or (probe-file path)
+                             ;; a socket file: probe-file may not resolve it
+                             (zerop (nth-value 2 (uiop:run-program (list "test" "-e" path)
+                                                                   :ignore-error-status t))))
+                         t)
   #+win32 (io-socket::%win-path-exists-p path))
 
 (defmacro with-unix-test-listener ((var path &rest keys) &body body)
@@ -130,12 +135,12 @@
   (let ((path (unix-temp-path)))
     (with-unix-test-listener (l path :mode #o600)
       (ok (equal path (socket-listener-path l)))
-      (let ((mode (nth-value 3 (sb-unix:unix-lstat path))))
+      (let ((mode (file-mode path)))
         (ok (= #o140000 (logand mode #o170000)) "a socket")
         (ok (= #o600 (logand mode #o777)) (format nil "mode ~o" (logand mode #o777)))))
     (with-unix-test-listener (l path :mode #o660)
       (ok (open-listener-p l))
-      (ok (= #o660 (logand (nth-value 3 (sb-unix:unix-lstat path)) #o777))))))
+      (ok (= #o660 (logand (file-mode path) #o777))))))
 
 (deftest unix-peer-credentials
   (let ((path (unix-temp-path)))
@@ -144,14 +149,23 @@
              (s (socket-accept l :timeout 5)))
         (unwind-protect
              (let ((server-side (socket-peer-credentials s))
-                   (client-side (socket-peer-credentials c))
-                   (pid (sb-unix:unix-getpid)))
-               (ok (eql pid (getf server-side :pid)) (format nil "~s" server-side))
-               (ok (eql pid (getf client-side :pid)) (format nil "~s" client-side))
-               #-win32
-               (progn
-                 (ok (eql (sb-unix:unix-getuid) (getf server-side :uid)))
-                 (ok (integerp (getf server-side :gid)))))
+                   (client-side (socket-peer-credentials c)))
+               #+abcl
+               ;; java's SO_PEERCRED: names, not numbers
+               (let ((me (java:jstatic "getProperty" "java.lang.System" "user.name")))
+                 (ok (equal me (getf server-side :user)) (format nil "~s" server-side))
+                 (ok (equal me (getf client-side :user)) (format nil "~s" client-side))
+                 (ok (stringp (getf server-side :group))))
+               #-abcl
+               (let ((pid (test-getpid)))
+                 #-(and ecl (not linux))
+                 (progn
+                   (ok (eql pid (getf server-side :pid)) (format nil "~s" server-side))
+                   (ok (eql pid (getf client-side :pid)) (format nil "~s" client-side)))
+                 #-win32
+                 (progn
+                   (ok (eql (test-getuid) (getf server-side :uid)))
+                   (ok (integerp (getf server-side :gid))))))
           (close c :abort t)
           (close s :abort t))))))
 
@@ -170,7 +184,7 @@
 (deftest unix-abstract-namespace
   #-linux (skip "abstract names: Linux only")
   #+linux
-  (let ((name (format nil "io-socket-test-~d" (sb-unix:unix-getpid))))
+  (let ((name (format nil "io-socket-test-~d" (test-getpid))))
     (with-unix-test-listener (l name :abstract t)
       (ok (not (path-exists-p name)) "no file")
       (unix-round-trip l name :abstract t))
@@ -179,6 +193,8 @@
       (unix-round-trip l name :abstract t))))
 
 (deftest unix-tls-over-unix-socket
+  #-sbcl (skip "io-socket/tls is SBCL only")
+  #+sbcl
   (let ((path (unix-temp-path)))
     (with-unix-test-listener (l path)
       (let* ((client (spawn "unix-test tls client"
@@ -215,7 +231,7 @@
 
 (defun uv-path ()
   "The uv executable on PATH, or NIL."
-  (let ((path (sb-ext:posix-getenv "PATH")))
+  (let ((path (uiop:getenv "PATH")))
     (when path
       (loop for dir in (uiop:split-string path :separator (string #+win32 #\; #-win32 #\:))
             for file = (format nil "~a~a~a" dir #+win32 "\\" #-win32 "/"
@@ -228,21 +244,21 @@
   (let ((file (format nil "~a.py" (unix-temp-path))))
     (with-open-file (o file :direction :output :if-exists :supersede)
       (write-string script o))
-    (sb-ext:run-program (uv-path) (list* "run" "--no-project" "python" file args)
-                        :output :stream :error :output :wait nil)))
+    (uiop:launch-program (list* (uv-path) "run" "--no-project" "python" file args)
+                         :output :stream :error-output :output)))
 
 (defun process-finish (p seconds)
   "Wait for P at most SECONDS. → (values exit-code output)."
   (loop with end = (+ (now) seconds)
-        while (and (sb-ext:process-alive-p p) (< (now) end))
+        while (and (uiop:process-alive-p p) (< (now) end))
         do (sleep 0.05))
-  (when (sb-ext:process-alive-p p)
-    (sb-ext:process-kill p 9)
-    (sb-ext:process-wait p))
-  (values (sb-ext:process-exit-code p)
-          (with-output-to-string (o)
-            (loop for line = (read-line (sb-ext:process-output p) nil)
-                  while line do (write-line line o)))))
+  (when (uiop:process-alive-p p)
+    (uiop:terminate-process p :urgent t))
+  (let ((code (uiop:wait-process p)))
+    (values code
+            (with-output-to-string (o)
+              (loop for line = (read-line (uiop:process-info-output p) nil)
+                    while line do (write-line line o))))))
 
 (defun wait-for-path (path seconds)
   (loop with end = (+ (now) seconds)

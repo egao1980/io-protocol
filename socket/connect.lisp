@@ -44,6 +44,9 @@ progress, and select() + SO_ERROR (%FINISH-CONNECT) decide."
                             ((plusp code) (return code))))
                  finally (return :in-progress))))))
 
+;; usocket's conditions carry no errno; a refused connect gets the OS's code
+(defconstant +econnrefused+ #+linux 111 #+win32 10061 #-(or linux win32) 61)
+
 (defun %address-literal (host)
   "HOST as an octet vector when it is an IPv4 or IPv6 address literal, else NIL.
 Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
@@ -56,7 +59,6 @@ Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
         ((and (= 3 (count #\. host)) (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
          (coerce (usocket:dotted-quad-to-vector-quad host) '(vector (unsigned-byte 8))))))
 
-#+sbcl
 (defun %resolve (host)
   (let ((literal (%address-literal host)))
     (if literal
@@ -168,4 +170,9 @@ bounds every wait. NODELAY disables Nagle's algorithm."
                                :read-timeout read-timeout
                                :write-timeout write-timeout))
               (usocket:timeout-error ()
-                (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))))))))
+                (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
+              ((or usocket:socket-error usocket:ns-error) (e)
+                (error 'io-socket-error
+                       :code (and (typep e 'usocket:connection-refused-error) +econnrefused+)
+                       :cause e
+                       :message (format nil "connect to ~a:~a failed: ~a" host port e)))))))))

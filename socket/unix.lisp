@@ -15,6 +15,33 @@
 ;;;; that file. :MODE sets the file's permission bits between bind() and
 ;;;; listen(), before anyone can connect.
 
+#-sbcl
+(defun %leave-stale-socket-file (path)
+  "Tests: bind a socket at PATH and close it without unlinking."
+  #+ccl
+  (let ((s (ccl:make-socket :address-family :file :connect :passive :local-filename path)))
+    ;; CCL's CLOSE unlinks the file: close the descriptor only
+    (ccl::fd-close (ccl:socket-os-fd s)))
+  #+ecl
+  (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (unwind-protect (sb-bsd-sockets:socket-bind sock path)
+      (sb-bsd-sockets:socket-close sock)))
+  #+abcl
+  (let ((ch (java:jstatic "open" "java.nio.channels.ServerSocketChannel"
+                          (java:jfield "java.net.StandardProtocolFamily" "UNIX"))))
+    (unwind-protect (java:jcall "bind" ch (java:jstatic "of" "java.net.UnixDomainSocketAddress" path))
+      (java:jcall "close" ch)))
+  path)
+
+(defun %check-portable-name-length (name)
+  "sun_path holds 104 octets on macOS and BSD, 108 on Linux, with the NUL."
+  (let ((max #+linux 107 #-linux 103)
+        (n (length (babel:string-to-octets name :encoding :utf-8))))
+    (when (> n max)
+      (error 'io-socket-error
+             :message (format nil "Unix-domain socket path too long (~d octets, at most ~d): ~s"
+                              n max name)))))
+
 (defun %local-name (path abstract)
   "→ (values name abstractp) for PATH, a string or pathname. A leading NUL
 character means the abstract namespace (Python's spelling)."
@@ -318,7 +345,13 @@ Windows: AF_UNIX (Windows 10 1803 and later)."
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
   #-sbcl
-  (error 'io-protocol:io-unimplemented :message "io-socket Unix-domain sockets need SBCL")
+  (multiple-value-bind (name abstract) (%local-name path abstract)
+    (when abstract
+      (error 'io-protocol:io-unimplemented
+             :message "io-socket abstract Unix-domain names need SBCL"))
+    (%check-portable-name-length name)
+    (wrap-socket (%portable-local-connect name)
+                 :read-timeout read-timeout :write-timeout write-timeout))
   #+sbcl
   (multiple-value-bind (name abstract) (%local-name path abstract)
     (%check-local-name-length name abstract)
@@ -348,7 +381,15 @@ abstract namespace; no file, so no MODE and nothing to remove."
   (check-type backlog (integer 1))
   (check-type mode (or null (integer 0 #o7777)))
   #-sbcl
-  (error 'io-protocol:io-unimplemented :message "io-socket Unix-domain sockets need SBCL")
+  (multiple-value-bind (name abstract) (%local-name path abstract)
+    (when abstract
+      (error 'io-protocol:io-unimplemented
+             :message "io-socket abstract Unix-domain names need SBCL"))
+    (%check-portable-name-length name)
+    (make-instance 'socket-listener
+                   :socket (%portable-local-listen name backlog mode unlink-stale)
+                   :path name
+                   :file-id t))
   #+sbcl
   (multiple-value-bind (name abstract) (%local-name path abstract)
     (%check-local-name-length name abstract)
@@ -402,7 +443,7 @@ Signals IO-SOCKET-ERROR when STREAM is not a Unix-domain socket."
   (check-type stream deadline-stream)
   (%check-open stream)
   #-sbcl
-  (error 'io-protocol:io-unimplemented :message "peer credentials need SBCL")
+  (return-from socket-peer-credentials (%portable-peer-credentials stream))
   #+(and sbcl win32)
   (when (slot-value stream 'pipe)
     (return-from socket-peer-credentials (list :pid (%pipe-peer-pid stream))))
