@@ -19,6 +19,18 @@ jobs:
     with:
       system: ${{ matrix.system }}
 
+  # CCL, ECL, ABCL (io-protocol#34): the whole io-socket test-op, UDP and Unix
+  # sockets included; TLS and named pipes are SBCL only and skip there.
+  test-impl:
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [ccl-bin, ecl, abcl-bin]
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    with:
+      lisp: ${{ matrix.lisp }}
+      system: io-socket
+
   # deadline-stream vs usocket fd-stream numbers (io-socket/bench test-op
   # prints them; it never fails on a ratio).
   bench:

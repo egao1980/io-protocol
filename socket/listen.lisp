@@ -53,12 +53,20 @@ takes connections from it; CLOSE-LISTENER closes it from any thread."))
   "The local port: the one chosen by the OS when SOCKET-LISTEN got port 0.
 NIL for a Unix-domain listener."
   (unless (socket-listener-path listener)
+    #+abcl
+    (let ((ch (usocket:socket (socket-listener-socket listener))))
+      (when (%java-channel-p ch)
+        (return-from socket-listener-port (nth-value 1 (%abcl-channel-local ch)))))
     (usocket:get-local-port (socket-listener-socket listener))))
 
 (defun socket-listener-host (listener)
   "The local address, an octet vector (4 for IPv4, 16 for IPv6). NIL for a
 Unix-domain listener (SOCKET-LISTENER-PATH)."
   (unless (socket-listener-path listener)
+    #+abcl
+    (let ((ch (usocket:socket (socket-listener-socket listener))))
+      (when (%java-channel-p ch)
+        (return-from socket-listener-host (values (%abcl-channel-local ch)))))
     (usocket:get-local-address (socket-listener-socket listener))))
 
 (defun socket-listen (host port &key (backlog 128) (reuse-address t))
@@ -102,12 +110,13 @@ SO_REUSEADDR there lets another socket take a bound port."
         (unless ok
           (sb-bsd-sockets:socket-close sock))))
     #-sbcl
-    (make-instance 'socket-listener
-                   :socket (handler-case
-                               (usocket:socket-listen host port :backlog backlog
-                                                                :reuse-address reuse-address
-                                                                :element-type '(unsigned-byte 8))
-                             ((or usocket:socket-error usocket:ns-error) (e) (fail e))))))
+    (let ((server (handler-case
+                      (usocket:socket-listen host port :backlog backlog
+                                                       :reuse-address reuse-address
+                                                       :element-type '(unsigned-byte 8))
+                    ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))
+      (make-instance 'socket-listener
+                     :socket #+abcl (%abcl-channel-server server) #-abcl server))))
 
 ;;; --- one accept attempt -----------------------------------------------------------
 
@@ -164,7 +173,7 @@ interrupted, or the peer gave up before we took it)."
       #+sbcl
       (%sys-wait (socket-listener-fd l) :input slice (%wake-fd (slot-value l 'wake)))
       #-sbcl
-      (usocket:wait-for-input (socket-listener-socket l) :timeout slice :ready-only t))))
+      (%wait-input (socket-listener-socket l) slice))))
 
 (defun socket-accept (listener &key timeout read-timeout write-timeout (nodelay t))
   "Take one connection from LISTENER. → a DEADLINE-STREAM with READ-TIMEOUT and
@@ -201,8 +210,13 @@ algorithm on the new connection."
               (declare (ignorable ready))
               #-sbcl
               (when (and ready (not (slot-value listener 'closed)))
-                (let ((conn (usocket:socket-accept (socket-listener-socket listener)
-                                                   :element-type '(unsigned-byte 8))))
+                (let ((conn (handler-case (%portable-accept listener)
+                                  (error (e)
+                                    (if (slot-value listener 'closed)
+                                        (return nil)
+                                        (error 'io-socket-error
+                                               :cause e
+                                               :message (format nil "accept failed: ~a" e)))))))
                   (when conn
                     (return (wrap-socket conn :read-timeout read-timeout
                                               :write-timeout write-timeout)))))))))))
@@ -263,13 +277,20 @@ Connections already accepted stay open. Idempotent. → T."
                #+win32
                (%wake (slot-value listener 'wake)))
              (%await-waiters listener 1))
-        (usocket:socket-close (socket-listener-socket listener))
+        #+sbcl (usocket:socket-close (socket-listener-socket listener))
+        #-sbcl (ignore-errors (%usocket-close (socket-listener-socket listener)))
         #+(and sbcl (not win32))
         (when poke (sb-bsd-sockets:socket-close poke))
         #+sbcl
         (%close-wake (slot-value listener 'wake))
         #+sbcl
-        (%unlink-listener-file listener))))
+        (%unlink-listener-file listener)
+        #-sbcl
+        (when (and (socket-listener-path listener) (slot-value listener 'file-id))
+          ;; the socket file this listener made (CCL removes it on close itself)
+          (setf (slot-value listener 'file-id) nil)
+          (when (eq (%portable-file-kind (socket-listener-path listener)) :socket)
+            (%portable-unlink (socket-listener-path listener)))))))
   t)
 
 (defmacro with-listener ((var host port &rest keys) &body body)

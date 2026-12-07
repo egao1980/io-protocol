@@ -8,32 +8,10 @@
 ;;; Unwrapped (cl+ssl's own stream used by both threads) this failed most
 ;;; cycles on Linux: SSL internal errors, bad record MACs, memory faults.
 
-(defun cert-path (name)
-  (namestring (asdf:system-relative-pathname
-               "io-socket" (format nil "tests/socket/certs/~a" name))))
-
 (defun stress-cycles (default)
   "IO_SOCKET_TLS_CYCLES, or DEFAULT."
   (let ((env (uiop:getenv "IO_SOCKET_TLS_CYCLES")))
     (or (and env (ignore-errors (parse-integer env))) default)))
-
-(defun spawn (name fn)
-  "Run FN in a thread. → (DONE-SEMAPHORE RESULT); RESULT becomes FN's value or
-the condition it signalled."
-  (let ((task (list (bt2:make-semaphore) :running)))
-    (bt2:make-thread (lambda ()
-                       (unwind-protect
-                            (setf (second task)
-                                  (handler-case (funcall fn)
-                                    (serious-condition (c) c)))
-                         (bt2:signal-semaphore (first task))))
-                     :name name)
-    task))
-
-(defun finished-p (task seconds)
-  "True once TASK's function has returned, waiting at most SECONDS."
-  (or (not (eq (second task) :running))
-      (and (bt2:wait-on-semaphore (first task) :timeout seconds) t)))
 
 (defun serve-tls-connection (conn flood)
   "TLS on CONN: a flooder thread while (CAR FLOOD), and a slow drainer here

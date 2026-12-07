@@ -44,6 +44,9 @@ progress, and select() + SO_ERROR (%FINISH-CONNECT) decide."
                             ((plusp code) (return code))))
                  finally (return :in-progress))))))
 
+;; usocket's conditions carry no errno; a refused connect gets the OS's code
+(defconstant +econnrefused+ #+linux 111 #+win32 10061 #-(or linux win32) 61)
+
 (defun %address-literal (host)
   "HOST as an octet vector when it is an IPv4 or IPv6 address literal, else NIL.
 Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
@@ -56,12 +59,19 @@ Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
         ((and (= 3 (count #\. host)) (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
          (coerce (usocket:dotted-quad-to-vector-quad host) '(vector (unsigned-byte 8))))))
 
-#+sbcl
 (defun %resolve (host)
   (let ((literal (%address-literal host)))
     (if literal
         (list literal)
         (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host))))))
+
+#+ecl
+(defun %ecl-connect-host (host port seconds nodelay)
+  "ECL: connect to the first IPv4 address of HOST. → a usocket, NIL on timeout."
+  (let ((address (find 4 (%resolve host) :key #'length)))
+    (unless address
+      (error 'io-socket-error :message (format nil "~a has no IPv4 address" host)))
+    (%ecl-connect address port seconds nodelay)))
 
 #+sbcl
 (defun %start-connect (address port nodelay)
@@ -160,12 +170,19 @@ bounds every wait. NODELAY disables Nagle's algorithm."
         (if (and left (<= left 0))
             (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
             (handler-case
-                (return
-                  (wrap-socket (usocket:socket-connect host port
-                                                       :element-type '(unsigned-byte 8)
-                                                       :timeout left
-                                                       :nodelay nodelay)
-                               :read-timeout read-timeout
-                               :write-timeout write-timeout))
+                (let ((us #+ecl (%ecl-connect-host host port left nodelay)
+                          #-ecl (usocket:socket-connect host port
+                                                        :element-type '(unsigned-byte 8)
+                                                        :timeout left
+                                                        :nodelay nodelay)))
+                  (if us
+                      (return (wrap-socket us :read-timeout read-timeout
+                                              :write-timeout write-timeout))
+                      (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))))
               (usocket:timeout-error ()
-                (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))))))))
+                (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
+              ((or usocket:socket-error usocket:ns-error) (e)
+                (error 'io-socket-error
+                       :code (and (typep e 'usocket:connection-refused-error) +econnrefused+)
+                       :cause e
+                       :message (format nil "connect to ~a:~a failed: ~a" host port e)))))))))

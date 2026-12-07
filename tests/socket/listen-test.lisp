@@ -158,7 +158,7 @@ length, 4 or 16."
 ;;; --- TLS accept ------------------------------------------------------------
 
 (deftest tls-accept-round-trip
-  (let ((ready (tls-ready-p)))
+  (let ((ready #+sbcl (tls-ready-p) #-sbcl "io-socket/tls is SBCL only"))
     (cond
       ((not (eq ready t)) (skip ready))
       #-sbcl
@@ -203,7 +203,7 @@ length, 4 or 16."
 
 (deftest tls-accept-handshake-is-bounded
   ;; a client that connects and never says hello
-  (let ((ready (tls-ready-p)))
+  (let ((ready #+sbcl (tls-ready-p) #-sbcl "io-socket/tls is SBCL only"))
     (cond
       ((not (eq ready t)) (skip ready))
       #-sbcl
