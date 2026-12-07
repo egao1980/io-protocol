@@ -134,15 +134,16 @@ usocket:stream-usocket, or NIL when the time ran out."
                    (error 'io-socket-error
                           :code (ignore-errors (sb-bsd-sockets::socket-error-errno e))
                           :cause e
-                          :message (format nil "connect to ~a:~a failed: ~a" address port e)))
+                          :message (format nil "connect to ~a:~a failed: ~a"
+                                          (%address-text address) port e)))
                  (unless (%ecl-poll fd t seconds)
                    (return-from %ecl-connect nil))))
              (let ((err (%ecl-so-error fd)))
                (unless (zerop err)
                  (error 'io-socket-error
                         :code err
-                        :message (format nil "connect to ~a:~a failed: errno ~a"
-                                         address port err))))
+                        :message (format nil "connect to ~a:~a failed: ~a"
+                                         (%address-text address) port (%ecl-strerror err)))))
              (setf (sb-bsd-sockets:non-blocking-mode sock) nil)
              (prog1 (usocket::make-stream-socket
                      :socket sock

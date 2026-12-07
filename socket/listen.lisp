@@ -82,7 +82,7 @@ SO_REUSEADDR there lets another socket take a bound port."
   (flet ((fail (e &optional code)
            (error 'io-socket-error
                   :code code :cause e
-                  :message (format nil "listen on ~a:~a failed: ~a" host port e))))
+                  :message (format nil "listen on ~a:~a failed: ~a" (%address-text host) port e))))
     #+sbcl
     (let* ((address (first (handler-case (%resolve host)
                              ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))
@@ -109,6 +109,11 @@ SO_REUSEADDR there lets another socket take a bound port."
                (fail e (sb-bsd-sockets::socket-error-errno e))))
         (unless ok
           (sb-bsd-sockets:socket-close sock))))
+    #+ecl
+    (let ((address (first (handler-case (%resolve host)
+                            ((or usocket:socket-error usocket:ns-error) (e) (fail e))))))
+      (when (= 16 (length address))    ; io-protocol#41
+        (error 'io-protocol:io-unimplemented :message "io-socket IPv6 listen on ECL")))
     #-sbcl
     (let ((server (handler-case
                       (usocket:socket-listen host port :backlog backlog

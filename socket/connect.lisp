@@ -65,13 +65,48 @@ Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
         (list literal)
         (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host))))))
 
+(defun %address-text (address)
+  "ADDRESS (an octet vector, a string or NIL) as text for messages: 127.0.0.1, ::1."
+  (if (and (vectorp address) (not (stringp address)) (member (length address) '(4 16)))
+      (usocket::host-to-hostname address)
+      address))
+
 #+ecl
 (defun %ecl-connect-host (host port seconds nodelay)
-  "ECL: connect to the first IPv4 address of HOST. → a usocket, NIL on timeout."
-  (let ((address (find 4 (%resolve host) :key #'length)))
+  "ECL: connect to the first IPv4 address of HOST. → a usocket, NIL on timeout.
+Only IPv6 addresses: IO-UNIMPLEMENTED (io-protocol#41)."
+  (let* ((addresses (%resolve host))
+         (address (find 4 addresses :key #'length)))
     (unless address
-      (error 'io-socket-error :message (format nil "~a has no IPv4 address" host)))
+      (if (find 16 addresses :key #'length)
+          (error 'io-protocol:io-unimplemented :message "io-socket IPv6 connect on ECL")
+          (error 'io-socket-error
+                 :message (format nil "~a has no IPv4 address" (%address-text host)))))
     (%ecl-connect address port seconds nodelay)))
+
+#+ccl
+(defun %ccl-connect-host (host port seconds nodelay)
+  "CCL: connect to each address of HOST in turn, the socket in that address's
+family. → a usocket. (usocket 0.8.9 tries :INTERNET6, then :INTERNET: a
+refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
+  (let ((last nil))
+    (dolist (address (%resolve host) (error last))
+      (handler-case
+          (let* ((family (if (= 16 (length address)) :internet6 :internet))
+                 (sock (usocket::with-mapped-conditions (nil host)
+                         (ccl:make-socket
+                          :type :stream
+                          :address-family family
+                          :remote-address (ccl:resolve-address
+                                           :host (usocket::host-to-hostname address)
+                                           :port port :socket-type :stream
+                                           :address-family family)
+                          :format :bivalent
+                          :nodelay nodelay
+                          :connect-timeout seconds))))
+            (return (usocket::make-stream-socket :socket sock :stream sock)))
+        ((or usocket:socket-error usocket:ns-error) (e)
+          (setf last e))))))
 
 #+sbcl
 (defun %start-connect (address port nodelay)
@@ -141,7 +176,7 @@ Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
                   (sb-bsd-sockets:socket-close sock)))))))
     (error 'io-socket-error
            :code (if (integerp last) last (and last (sb-bsd-sockets::socket-error-errno last)))
-           :message (format nil "connect to ~a:~a failed~@[: ~a~]" host port
+           :message (format nil "connect to ~a:~a failed~@[: ~a~]" (%address-text host) port
                             (if (integerp last)
                                 #-win32 (sb-int:strerror last)
                                 #+win32 (%wsa-error-name last)
@@ -171,7 +206,8 @@ bounds every wait. NODELAY disables Nagle's algorithm."
             (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
             (handler-case
                 (let ((us #+ecl (%ecl-connect-host host port left nodelay)
-                          #-ecl (usocket:socket-connect host port
+                          #+ccl (%ccl-connect-host host port left nodelay)
+                          #-(or ecl ccl) (usocket:socket-connect host port
                                                         :element-type '(unsigned-byte 8)
                                                         :timeout left
                                                         :nodelay nodelay)))
@@ -185,4 +221,5 @@ bounds every wait. NODELAY disables Nagle's algorithm."
                 (error 'io-socket-error
                        :code (and (typep e 'usocket:connection-refused-error) +econnrefused+)
                        :cause e
-                       :message (format nil "connect to ~a:~a failed: ~a" host port e)))))))))
+                       :message (format nil "connect to ~a:~a failed: ~a"
+                                        (%address-text host) port e)))))))))
