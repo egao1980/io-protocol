@@ -1,7 +1,7 @@
 (defsystem "io-protocol"
   :version "0.2.0"
   :description "CLOS object streams for cl-stack — ObjectInput/Output with default prin1/read (no serdes)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("trivial-gray-streams" "babel")
 
