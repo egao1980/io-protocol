@@ -29,7 +29,7 @@ Binary streams use the same printed text via Babel UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.10.1`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.10.2`.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 
