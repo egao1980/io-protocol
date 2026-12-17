@@ -1,12 +1,14 @@
 (defsystem "io-socket"
-  :version "0.10.2"
+  :version "0.11.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("io-protocol" "usocket" "trivial-gray-streams" "babel")
+  :depends-on ((:version "io-protocol" "0.3.0") (:version "ip-protocol" "0.2.1")
+               "usocket" "trivial-gray-streams" "babel")
   :serial t
   :pathname "socket"
   :components ((:file "package")
+               (:file "internals")
                (:file "conditions")
                (:file "deadline")
                (:file "platform")
@@ -28,7 +30,7 @@
 (defsystem "io-socket/tests"
   ;; io-socket/tls and its tests are SBCL only (README, Limits)
   :depends-on ("io-socket" (:feature :sbcl "io-socket/tls") "rove" "bordeaux-threads"
-                           (:feature :sbcl "cl-stack-ssl"))
+               (:feature :sbcl "cl-stack-ssl"))
   :pathname "tests/socket"
   :serial t
   :components ((:file "package")
@@ -43,10 +45,12 @@
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")
-               (:file "pipe-test"))
+               (:file "pipe-test")
+               (:file "resolve-test")
+               (:file "object-stream-test"))
   :perform (test-op (o c)
-             (unless (symbol-call :rove :run c)
-               (error "tests failed for ~A" (component-name c)))))
+                    (unless (symbol-call :rove :run c)
+                      (error "tests failed for ~A" (component-name c)))))
 
 (defsystem "io-socket/bench"
   :description "Benchmark: deadline-stream vs usocket's fd-stream (not run by test-op)"

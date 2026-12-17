@@ -109,6 +109,23 @@ once RELEASE (a semaphore) is signalled."
           (bt2:signal-semaphore release))
         (ok (eq t (join-within client 5)))))))
 
+(deftest tls-write-after-close-is-a-socket-error
+  ;; io-protocol#49 (9)
+  (with-tls-ready
+    (with-test-listener (l "127.0.0.1")
+      (let* ((release (bt2:make-semaphore))
+             (client (tls-client-sends (socket-listener-port l) (octets 2 9) release :clean t))
+             (s (accept-test-tls l)))
+        (unwind-protect
+             (progn
+               (close s)
+               (let ((r (timed (write-byte 1 s))))
+                 (ok (typep r 'io-socket-error) (format nil "~a" r)))
+               (let ((r (timed (write-sequence (octets 10) s))))
+                 (ok (typep r 'io-socket-error) (format nil "~a" r))))
+          (bt2:signal-semaphore release))
+        (ok (eq t (join-within client 5)))))))
+
 (deftest tls-accept-failed-handshake-is-an-io-socket-error
   ;; a client that speaks plain HTTP to a TLS port
   (with-tls-ready

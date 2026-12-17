@@ -1,10 +1,10 @@
 # io-protocol
 
-CLOS **object streams** for [cl-stack](https://github.com/egao1980/cl-stack) — Java `ObjectInput` / `ObjectOutput` shape with default **`prin1` / `read`**.
+CLOS **object streams** for [cl-stack](https://github.com/egao1980/cl-stack) — Java `ObjectInput` / `ObjectOutput` shape: **`prin1`** out, a **safe reader** in.
 
-Nick: **`stack-io`**. OCI: `ghcr.io/egao1980/cl-systems/io-protocol:0.2.0`
+Nick: **`stack-io`**. OCI: `ghcr.io/egao1980/cl-systems/io-protocol:0.3.0`
 
-**No serdes dependency.** Format codecs live in [`serdes-protocol`](https://github.com/egao1980/serdes-protocol).  
+Format codecs live in [`serdes-protocol`](https://github.com/egao1980/serdes-protocol); `read-object` uses its safe S-expression reader (`sexp-protocol:safe-read-sexp`).  
 **Cookbook:** [io.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/io.md) · Brief: [io.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/io.md).
 
 ```lisp
@@ -24,12 +24,24 @@ Nick: **`stack-io`**. OCI: `ghcr.io/egao1980/cl-systems/io-protocol:0.2.0`
 ;; ⇒ ((:A 1) "hi" :EOF)
 ```
 
-Binary streams use the same printed text via Babel UTF-8.
+Binary streams use the same printed text as UTF-8.
+
+**`read-object` is safe on untrusted input** *(0.3.0)*. It never evaluates (`#.` is refused) and never interns. Symbols read as `NIL`, `T`, keywords that already exist in the image, and the symbols given to `make-object-input-stream :symbols`. Anything else (another symbol, `pkg::name`, `#.`, `#S`, `#+`, backquote, bad syntax, input that ends inside an object) signals `io-read-error`.
+
+```lisp
+(stack-io:make-object-input-stream raw :symbols '(my-app:start my-app:stop))
+```
+
+- 0.2.0 used plain `read`: `#.` ran code and any symbol was interned. Code that read its own symbols back must now list them in `:symbols`.
+- End of input inside an object is now `io-read-error` (0.2.0: `:eof` on character streams).
+- A binary object stream reads what the underlying stream has ready and waits only for the end of the current object, so `read-object` on a socket returns as soon as the object has arrived. UTF-8 is decoded incrementally; ill-formed octets read as U+FFFD.
 
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.10.2`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.11.0`.
+
+Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
 A binary Gray stream with 64 KiB input and output buffers over a **non-blocking** socket. Every wait ends at the earlier of the stream's idle window and the thread's absolute deadline. Sockets are wrapped the same way on every OS, so there is one code path and one set of conditions.
 

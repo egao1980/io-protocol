@@ -308,6 +308,8 @@ for reads, once the raw stream is shut down or this one closed."
                  t))))))
 
 (defmethod trivial-gray-streams:stream-write-byte ((s tls-stream) byte)
+  ;; io-protocol#49: a write to a closed stream fails at once
+  (%tls-check-open s)
   (with-slots (obuf opos) s
     (declare (type octets obuf) (type fixnum opos))
     (when (>= opos +tls-buffer-size+)
@@ -319,6 +321,7 @@ for reads, once the raw stream is shut down or this one closed."
 
 (defmethod trivial-gray-streams:stream-write-sequence
     ((s tls-stream) seq start end &key)
+  (%tls-check-open s)
   (let ((end (or end (length seq)))
         (start start))
     (declare (type fixnum start end))

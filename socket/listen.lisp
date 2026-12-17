@@ -114,6 +114,10 @@ SO_REUSEADDR there lets another socket take a bound port."
                             ((or usocket:socket-error usocket:ns-error) (e) (fail e))))))
       (when (= 16 (length address))    ; io-protocol#41
         (error 'io-protocol:io-unimplemented :message "io-socket IPv6 listen on ECL")))
+    #-(or sbcl ecl)
+    ;; A bad literal or an unknown name: IO-SOCKET-ERROR here, as on SBCL
+    ;; (CCL's own lookup error is not a usocket condition, io-protocol#48).
+    (%resolve host)
     #-sbcl
     (let ((server (handler-case
                       (usocket:socket-listen host port :backlog backlog

@@ -3,7 +3,9 @@
 ;;;; Object streams — Gray pass-through + default prin1/read (no serdes).
 
 (defclass object-input-stream ()
-  ((underlying :initarg :underlying :reader underlying-stream)))
+  ((underlying :initarg :underlying :reader underlying-stream)
+   (symbols :initarg :symbols :initform nil :reader object-input-stream-symbols
+            :documentation "Symbols READ-OBJECT may return besides NIL, T and keywords that exist.")))
 
 (defclass object-output-stream ()
   ((underlying :initarg :underlying :reader underlying-stream)))
@@ -18,7 +20,9 @@
 
 (defclass binary-object-input-stream
     (object-input-stream trivial-gray-streams:fundamental-binary-input-stream)
-  ((pending :initform "" :accessor %binary-pending)))
+  ((pending :initform "" :accessor %binary-pending)
+   (decoder :initform (encoding-protocol:make-utf-8-decoder) :reader %binary-decoder)
+   (eof :initform nil :accessor %binary-eof)))
 
 (defclass binary-object-output-stream
     (object-output-stream trivial-gray-streams:fundamental-binary-output-stream)
@@ -85,7 +89,11 @@
   (:documentation "Write OBJECT. Default: prin1 + space separator."))
 
 (defgeneric read-object (stream &key)
-  (:documentation "Read one object. Default: plain READ; EOF → :eof."))
+  (:documentation "Read one object; :EOF at end of stream. Default: the safe
+S-expression reader of sexp-protocol: no #., no interning. Symbols read as
+NIL, T, keywords that already exist and the stream's
+OBJECT-INPUT-STREAM-SYMBOLS; any other symbol, refused syntax, bad input or
+input that ends inside an object signals IO-READ-ERROR."))
 
 (defmethod write-object ((s character-object-output-stream) object &key)
   (let ((u (underlying-stream s)))
@@ -93,13 +101,47 @@
     (write-char #\Space u)
     object))
 
-(defmethod read-object ((s character-object-input-stream) &key)
+(defun %blank-char-p (char)
+  (member char '(#\Space #\Tab #\Newline #\Return #\Page)))
+
+(defun %skip-blank (in)
+  "Skip whitespace and ; comments on character stream IN. → T at end of input."
+  (loop
+    (let ((c (peek-char nil in nil nil)))
+      (cond ((null c) (return t))
+            ((%blank-char-p c) (read-char in))
+            ((char= c #\;) (read-line in nil nil))
+            (t (return nil))))))
+
+(defun %unknown-symbol (name keywordp)
+  "Unknown-symbol policy of READ-OBJECT: a keyword that already exists, else
+IO-READ-ERROR. Never interns."
+  (or (and keywordp (find-symbol name :keyword))
+      (error 'io-read-error
+             :message (format nil "symbol ~:[~;:~]~a is not allowed" keywordp name))))
+
+(defun %read-safe (in symbols)
+  "One object from character stream IN, never interning or evaluating.
+→ (values object nil), or (values nil :incomplete) when input ends inside it."
   (handler-case
-      (read (underlying-stream s))
-    (end-of-file ()
-      :eof)
-    (reader-error (e)
-      (error 'io-read-error :message (princ-to-string e)))))
+      (values (sexp-protocol:safe-read-sexp in :symbols symbols
+                                               :unknown-symbol #'%unknown-symbol)
+              nil)
+    (serdes-protocol:serdes-error (e)
+      (let ((cause (serdes-protocol:serdes-error-cause e)))
+        (cond ((typep cause 'end-of-file) (values nil :incomplete))
+              ((typep cause 'io-error) (error cause))
+              (t (error 'io-read-error :message (princ-to-string e))))))))
+
+(defmethod read-object ((s character-object-input-stream) &key)
+  (let ((in (underlying-stream s)))
+    (if (%skip-blank in)
+        :eof
+        (multiple-value-bind (object state)
+            (%read-safe in (object-input-stream-symbols s))
+          (if state
+              (error 'io-read-error :message "incomplete object at end of stream")
+              object)))))
 
 (defun %binary-write-text (stream text)
   (let ((octets (babel:string-to-octets text :encoding :utf-8))
@@ -113,40 +155,78 @@
     (%binary-write-text s text)
     object))
 
+(defun %octet-ready-p (stream)
+  "True when an octet can be read from STREAM without waiting. A stream with no
+LISTEN method counts as not ready."
+  (handler-case (listen stream)
+    (error () nil)))
+
+(defun %delimiter-octet-p (octet)
+  "Space, tab, LF, FF, CR, ) or \": an object can end at OCTET."
+  (member octet '(32 9 10 12 13 41 34)))
+
 (defun %binary-refill (s)
-  "Append decoded UTF-8 from underlying into PENDING. Returns T if any bytes read."
-  (let* ((u (underlying-stream s))
-         (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
-         (n (read-sequence chunk u)))
-    (when (plusp n)
-      (setf (%binary-pending s)
-            (concatenate 'string
-                         (%binary-pending s)
-                         (babel:octets-to-string chunk :end n :encoding :utf-8)))
-      t)))
+  "Read octets from the underlying stream and append their text to PENDING:
+at least one, then on while more are ready or until a delimiter octet (no
+object can be accepted without one), at most 4096. UTF-8 sequences cut by the
+chunk end complete with the next refill. Sets EOF at end of stream."
+  (let ((u (underlying-stream s))
+        (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
+        (n 0))
+    (loop
+      (let ((b (read-byte u nil nil)))
+        (unless b
+          (setf (%binary-eof s) t)
+          (return))
+        (setf (aref chunk n) b)
+        (incf n)
+        (when (or (= n (length chunk))
+                  (and (%delimiter-octet-p b) (not (%octet-ready-p u))))
+          (return))))
+    (let ((text (encoding-protocol:utf-8-decoder-feed
+                 (%binary-decoder s) chunk :end n :final (%binary-eof s))))
+      (setf (%binary-pending s) (concatenate 'string (%binary-pending s) text)))))
+
+(defun %object-ended-p (text end object)
+  "True when OBJECT, read from TEXT up to END, cannot go on with more input:
+text follows it, it ended at whitespace, or it is a list, vector or string
+closed by its last character."
+  (or (< end (length text))
+      (and (plusp end)
+           (let ((c (char text (1- end))))
+             (or (%blank-char-p c)
+                 (and (member c '(#\) #\")) (typep object '(or cons array))))))))
 
 (defmethod read-object ((s binary-object-input-stream) &key)
   (loop
-    (when (and (zerop (length (%binary-pending s)))
-               (not (%binary-refill s)))
-      (return-from read-object :eof))
-    (handler-case
-        (with-input-from-string (in (%binary-pending s))
-          (let* ((eof (list :eof))
-                 (obj (read in nil eof)))
-            (cond
-              ((eq obj eof)
-               (unless (%binary-refill s)
-                 (return-from read-object :eof)))
-              (t
-               (setf (%binary-pending s)
-                     (subseq (%binary-pending s) (file-position in)))
-               (return-from read-object obj)))))
-      (end-of-file ()
-        (unless (%binary-refill s)
-          (error 'io-read-error :message "incomplete object at end of stream")))
-      (reader-error (e)
-        (error 'io-read-error :message (princ-to-string e))))))
+    (let ((text (%binary-pending s)))
+      (with-input-from-string (in text)
+        (if (%skip-blank in)
+            (progn
+              ;; Blanks only: drop them, unless a comment is still open.
+              (unless (find #\; text)
+                (setf (%binary-pending s) ""))
+              (when (%binary-eof s)
+                (setf (%binary-pending s) "")
+                (return :eof)))
+            (multiple-value-bind (object state)
+                (handler-case (%read-safe in (object-input-stream-symbols s))
+                  (io-read-error (e)
+                    ;; A refusal of the last token may be a token cut short
+                    ;; (a prefix of an allowed name): wait for the rest.
+                    (if (or (%binary-eof s) (< (file-position in) (length text)))
+                        (error e)
+                        (values nil :incomplete))))
+              (let ((end (file-position in)))
+                (cond ((and (null state)
+                            (or (%binary-eof s) (%object-ended-p text end object)))
+                       (setf (%binary-pending s) (subseq text end))
+                       (return object))
+                      ((and state (%binary-eof s))
+                       (error 'io-read-error
+                              :message "incomplete object at end of stream")))))))
+      (unless (%binary-eof s)
+        (%binary-refill s)))))
 
 ;;; Factories
 
@@ -162,13 +242,16 @@ ELEMENT-TYPE is CHARACTER (default) or (UNSIGNED-BYTE 8)."
      (error 'io-error
             :message (format nil "unsupported element-type ~S" element-type)))))
 
-(defun make-object-input-stream (underlying &key (element-type 'character))
-  "Wrap UNDERLYING as an object-input-stream."
+(defun make-object-input-stream (underlying &key (element-type 'character) symbols)
+  "Wrap UNDERLYING as an object-input-stream. SYMBOLS: the symbols READ-OBJECT
+may return besides NIL, T and keywords that already exist."
   (cond
     ((subtypep element-type 'character)
-     (make-instance 'character-object-input-stream :underlying underlying))
+     (make-instance 'character-object-input-stream :underlying underlying
+                                                   :symbols symbols))
     ((equal element-type '(unsigned-byte 8))
-     (make-instance 'binary-object-input-stream :underlying underlying))
+     (make-instance 'binary-object-input-stream :underlying underlying
+                                                :symbols symbols))
     (t
      (error 'io-error
             :message (format nil "unsupported element-type ~S" element-type)))))

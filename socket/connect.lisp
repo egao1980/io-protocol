@@ -47,28 +47,51 @@ progress, and select() + SO_ERROR (%FINISH-CONNECT) decide."
 ;; usocket's conditions carry no errno; a refused connect gets the OS's code
 (defconstant +econnrefused+ #+linux 111 #+win32 10061 #-(or linux win32) 61)
 
+(defun %ip-octets (address)
+  "The octets of ADDRESS (an ip-protocol address), network order."
+  (let* ((n (if (= 4 (ip-protocol:ip-version address)) 4 16))
+         (integer (ip-protocol:ip-integer address))
+         (octets (make-array n :element-type '(unsigned-byte 8))))
+    (dotimes (i n octets)
+      (setf (aref octets i) (ldb (byte 8 (* 8 (- n 1 i))) integer)))))
+
 (defun %address-literal (host)
   "HOST as an octet vector when it is an IPv4 or IPv6 address literal, else NIL.
-Literals never go to the resolver: Windows' gethostbyname() knows no IPv6."
-  (cond ((and (vectorp host) (member (length host) '(4 16))) host)
-        ((not (stringp host)) nil)
-        ((string= host "::") (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
-        ((and (find #\: host)
-              (every (lambda (c) (or (digit-char-p c 16) (char= c #\:))) host))
-         (coerce (usocket:ipv6-host-to-vector host) '(vector (unsigned-byte 8))))
-        ((and (= 3 (count #\. host)) (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
-         (coerce (usocket:dotted-quad-to-vector-quad host) '(vector (unsigned-byte 8))))))
+Literals never go to the resolver: Windows' gethostbyname() knows no IPv6. A
+string that can only be a literal (it has a colon, or only digits and dots)
+and does not parse as one signals IO-SOCKET-ERROR (io-protocol#48)."
+  (cond ((stringp host)
+         (when (or (find #\: host)
+                   (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
+           (handler-case (%ip-octets (ip-protocol:parse-ip host))
+             (ip-protocol:ip-error (e)
+               (error 'io-socket-error
+                      :cause e
+                      :message (format nil "bad address literal ~s: ~a"
+                                       host (ip-protocol:ip-error-message e)))))))
+        ;; An octet vector; a string is a vector too, so this comes after
+        ;; STRINGP (io-protocol#46).
+        ((and (vectorp host) (member (length host) '(4 16))
+              (every (lambda (b) (typep b '(unsigned-byte 8))) host))
+         host)))
 
 (defun %resolve (host)
+  "HOST's addresses (octet vectors). A literal is not looked up. A failed
+lookup signals IO-SOCKET-ERROR with the usocket condition as cause."
   (let ((literal (%address-literal host)))
     (if literal
         (list literal)
-        (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host))))))
+        (handler-case
+            (usocket:get-hosts-by-name (if (stringp host) host (princ-to-string host)))
+          ((or usocket:ns-error usocket:socket-error) (e)
+            (error 'io-socket-error
+                   :cause e
+                   :message (format nil "cannot resolve ~a: ~a" host e)))))))
 
 (defun %address-text (address)
   "ADDRESS (an octet vector, a string or NIL) as text for messages: 127.0.0.1, ::1."
   (if (and (vectorp address) (not (stringp address)) (member (length address) '(4 16)))
-      (usocket::host-to-hostname address)
+      (usocket:host-to-hostname address)
       address))
 
 #+ecl
@@ -93,12 +116,12 @@ refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
     (dolist (address (%resolve host) (error last))
       (handler-case
           (let* ((family (if (= 16 (length address)) :internet6 :internet))
-                 (sock (usocket::with-mapped-conditions (nil host)
+                 (sock (usocket:with-mapped-conditions (nil host)
                          (ccl:make-socket
                           :type :stream
                           :address-family family
                           :remote-address (ccl:resolve-address
-                                           :host (usocket::host-to-hostname address)
+                                           :host (usocket:host-to-hostname address)
                                            :port port :socket-type :stream
                                            :address-family family)
                           :format :bivalent
@@ -182,6 +205,26 @@ refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
                                 #+win32 (%wsa-error-name last)
                                 last)))))
 
+#-(or sbcl ecl ccl)
+(defun %generic-connect-host (host port seconds nodelay)
+  "Elsewhere (ABCL): connect to each address of HOST in turn (%RESOLVE), by its
+literal text, so usocket never looks a name up itself and a bad literal or an
+unknown name is IO-SOCKET-ERROR (io-protocol#46, #48). → a usocket, NIL on
+timeout."
+  (let ((last nil))
+    (dolist (address (%resolve host)
+                     (if last
+                         (error last)
+                         (error 'io-socket-error
+                                :message (format nil "~a has no address" host))))
+      (handler-case
+          (return (usocket:socket-connect (usocket:host-to-hostname address) port
+                                          :element-type '(unsigned-byte 8)
+                                          :timeout seconds
+                                          :nodelay nodelay))
+        (usocket:timeout-error (e) (error e))
+        (usocket:socket-error (e) (setf last e))))))
+
 (defun socket-connect (host port &key connect-timeout read-timeout write-timeout
                                       (nodelay t))
   "Connect to HOST:PORT over TCP. → a DEADLINE-STREAM. CONNECT-TIMEOUT bounds the
@@ -207,10 +250,7 @@ bounds every wait. NODELAY disables Nagle's algorithm."
             (handler-case
                 (let ((us #+ecl (%ecl-connect-host host port left nodelay)
                           #+ccl (%ccl-connect-host host port left nodelay)
-                          #-(or ecl ccl) (usocket:socket-connect host port
-                                                        :element-type '(unsigned-byte 8)
-                                                        :timeout left
-                                                        :nodelay nodelay)))
+                          #-(or ecl ccl) (%generic-connect-host host port left nodelay)))
                   (if us
                       (return (wrap-socket us :read-timeout read-timeout
                                               :write-timeout write-timeout))
