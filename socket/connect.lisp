@@ -205,6 +205,26 @@ refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
                                 #+win32 (%wsa-error-name last)
                                 last)))))
 
+#-(or sbcl ecl ccl)
+(defun %generic-connect-host (host port seconds nodelay)
+  "Elsewhere (ABCL): connect to each address of HOST in turn (%RESOLVE), by its
+literal text, so usocket never looks a name up itself and a bad literal or an
+unknown name is IO-SOCKET-ERROR (io-protocol#46, #48). → a usocket, NIL on
+timeout."
+  (let ((last nil))
+    (dolist (address (%resolve host)
+                     (if last
+                         (error last)
+                         (error 'io-socket-error
+                                :message (format nil "~a has no address" host))))
+      (handler-case
+          (return (usocket:socket-connect (usocket:host-to-hostname address) port
+                                          :element-type '(unsigned-byte 8)
+                                          :timeout seconds
+                                          :nodelay nodelay))
+        (usocket:timeout-error (e) (error e))
+        (usocket:socket-error (e) (setf last e))))))
+
 (defun socket-connect (host port &key connect-timeout read-timeout write-timeout
                                       (nodelay t))
   "Connect to HOST:PORT over TCP. → a DEADLINE-STREAM. CONNECT-TIMEOUT bounds the
@@ -230,10 +250,7 @@ bounds every wait. NODELAY disables Nagle's algorithm."
             (handler-case
                 (let ((us #+ecl (%ecl-connect-host host port left nodelay)
                           #+ccl (%ccl-connect-host host port left nodelay)
-                          #-(or ecl ccl) (usocket:socket-connect host port
-                                                        :element-type '(unsigned-byte 8)
-                                                        :timeout left
-                                                        :nodelay nodelay)))
+                          #-(or ecl ccl) (%generic-connect-host host port left nodelay)))
                   (if us
                       (return (wrap-socket us :read-timeout read-timeout
                                               :write-timeout write-timeout))
