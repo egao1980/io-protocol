@@ -318,6 +318,9 @@ Each send restarts the write timeout's idle window."
     i))
 
 (defmethod trivial-gray-streams:stream-write-byte ((s deadline-stream) byte)
+  ;; io-protocol#49: a write to a closed or shut stream fails at once
+  (%check-open s)
+  (%check-not-shut s)
   (with-slots (obuf opos) s
     (declare (type octets obuf) (type fixnum opos))
     (when (>= opos +buffer-size+)
@@ -328,6 +331,8 @@ Each send restarts the write timeout's idle window."
 
 (defmethod trivial-gray-streams:stream-write-sequence
     ((s deadline-stream) seq start end &key)
+  (%check-open s)
+  (%check-not-shut s)
   (let ((end (or end (length seq)))
         (start start))
     (declare (type fixnum start end))

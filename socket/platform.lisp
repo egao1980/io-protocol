@@ -289,10 +289,16 @@ or NIL, is watched for reading as well: a datagram on it ends the wait
     (defun %make-wake ()
       "A loopback UDP socket (an SB-BSD-SOCKETS socket) that a wait watches next
 to the stream's descriptor, or NIL when none can be made (waits then use
-0.1 s slices)."
+0.1 s slices). It is connected to itself, so the kernel drops datagrams from
+any other sender: no other process can make it readable (io-protocol#49)."
       (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram
                                                           :protocol :udp)))
-        (handler-case (progn (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0) s)
+        (handler-case
+            (progn
+              (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0)
+              (multiple-value-bind (address port) (sb-bsd-sockets:socket-name s)
+                (sb-bsd-sockets:socket-connect s address port))
+              s)
           (error ()
             (ignore-errors (sb-bsd-sockets:socket-close s))
             nil))))
@@ -301,13 +307,13 @@ to the stream's descriptor, or NIL when none can be made (waits then use
       (and wake (sb-bsd-sockets:socket-file-descriptor wake)))
 
     (defun %wake (wake)
-      "Make WAKE readable for good: one datagram to itself, never read."
+      "Make WAKE readable for good: one datagram to itself (it is connected to
+itself), never read."
       (when wake
         (ignore-errors
-          (multiple-value-bind (address port) (sb-bsd-sockets:socket-name wake)
-            (sb-bsd-sockets:socket-send wake (make-array 1 :element-type '(unsigned-byte 8)
-                                                           :initial-element 0)
-                                        1 :address (list address port))))))
+          (sb-bsd-sockets:socket-send wake (make-array 1 :element-type '(unsigned-byte 8)
+                                                         :initial-element 0)
+                                      1))))
 
     (defun %close-wake (wake)
       (when wake

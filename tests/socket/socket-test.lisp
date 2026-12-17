@@ -286,6 +286,16 @@ condition, seconds from STOP to READ's return), or (values :still-blocked nil)."
       (ok (not (listen s)))
       (ok (eq :eof (read-byte s nil :eof))))))
 
+(deftest write-after-close-is-a-socket-error
+  ;; io-protocol#49 (9): the first write fails, not the flush
+  (with-peer (port) #'silent-peer
+    (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5)))
+      (close s)
+      (let ((r (timed (write-byte 1 s))))
+        (ok (typep r 'io-socket-error) (format nil "~a" r)))
+      (let ((r (timed (write-sequence (octets 10) s))))
+        (ok (typep r 'io-socket-error) (format nil "~a" r))))))
+
 (deftest connect-refused-is-a-socket-error
   (let* ((l (listener))
          (port (listener-port l)))

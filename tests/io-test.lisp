@@ -80,3 +80,100 @@
                                             :underlying (make-string-output-stream))
                              1)
                'io-unimplemented)))
+
+;;; io-protocol#45: no #. and no interning
+
+(defvar *evaluated* nil)
+
+(defun %octets (text)
+  (coerce (babel:string-to-octets text :encoding :utf-8)
+          '(vector (unsigned-byte 8))))
+
+(defun %binary-in (text &key symbols (class '%byte-vector-input-stream))
+  (make-object-input-stream (make-instance class :buffer (%octets text))
+                            :element-type '(unsigned-byte 8) :symbols symbols))
+
+(defun %char-in (text &key symbols)
+  (make-object-input-stream (make-string-input-stream text) :symbols symbols))
+
+(deftest read-eval-is-refused
+  (dolist (make (list #'%char-in #'%binary-in))
+    (setf *evaluated* nil)
+    (ok (signals (read-object (funcall make "#.(error \"x\") ")) 'io-read-error))
+    (ok (signals (read-object (funcall make "#.(setf io-protocol/tests::*evaluated* t) "))
+                 'io-read-error))
+    (ok (null *evaluated*))))
+
+(deftest symbols-are-not-interned
+  (dolist (make (list #'%char-in #'%binary-in))
+    (ok (signals (read-object (funcall make "io-protocol::zzz-attacker-sym-45 "))
+                 'io-read-error))
+    (ok (signals (read-object (funcall make "zzz-attacker-sym-45 ")) 'io-read-error))
+    (ok (signals (read-object (funcall make ":zzz-attacker-kw-45 ")) 'io-read-error))
+    (ok (null (find-symbol "ZZZ-ATTACKER-SYM-45" :io-protocol)))
+    (ok (null (find-symbol "ZZZ-ATTACKER-SYM-45" :cl-user)))
+    (ok (null (find-symbol "ZZZ-ATTACKER-KW-45" :keyword)))))
+
+(deftest allowed-symbols-and-existing-keywords
+  (dolist (make (list #'%char-in #'%binary-in))
+    (let ((in (funcall make "(:a nil t allowed-sym) ; note" :symbols '(allowed-sym))))
+      (ok (equal '(:a nil t allowed-sym) (read-object in)))
+      (ok (eq :eof (read-object in))))))
+
+(deftest incomplete-object-at-eof-is-a-read-error
+  (dolist (make (list #'%char-in #'%binary-in))
+    (ok (signals (read-object (funcall make "(1 2")) 'io-read-error))))
+
+;;; io-protocol#47: binary refill boundaries and blocking
+
+(defun %spaces-then (n text)
+  (concatenate 'string (make-string n :initial-element #\Space) text))
+
+(defun %read-all (in)
+  (loop for x = (read-object in)
+        collect x
+        until (eq x :eof)))
+
+(deftest binary-token-across-a-refill
+  (ok (equal '(123456 789 :eof)
+             (%read-all (%binary-in (%spaces-then 4093 "123456 789 "))))))
+
+(deftest binary-utf-8-across-a-refill
+  (let ((e-acute (string (code-char 233))))
+    (ok (equal (list e-acute :eof)
+               (%read-all (%binary-in (%spaces-then 4094 (format nil "~s " e-acute))))))))
+
+(defclass %trickle-input-stream (%byte-vector-input-stream) ()
+  (:documentation "One octet per read; never LISTEN-ready."))
+
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s %trickle-input-stream) seq start end &key)
+  (let ((b (if (< start end) (trivial-gray-streams:stream-read-byte s) :eof)))
+    (if (eq b :eof)
+        start
+        (progn (setf (aref seq start) b) (1+ start)))))
+
+(defmethod trivial-gray-streams:stream-listen ((s %trickle-input-stream))
+  nil)
+
+(defclass %live-input-stream (%byte-vector-input-stream) ()
+  (:documentation "A peer that sent BUFFER and waits: a read past it is an error."))
+
+(defmethod trivial-gray-streams:stream-read-byte ((s %live-input-stream))
+  (if (>= (%pos s) (length (%buf s)))
+      (error "read past the octets sent: would block")
+      (call-next-method)))
+
+(defmethod trivial-gray-streams:stream-listen ((s %live-input-stream))
+  (< (%pos s) (length (%buf s))))
+
+(deftest binary-one-octet-per-read
+  (let ((e-acute (string (code-char 233))))
+    (ok (equal (list '(:a 1) 123456 e-acute :eof)
+               (%read-all (%binary-in (format nil "(:a 1) 123456 ~s " e-acute)
+                                      :class '%trickle-input-stream))))))
+
+(deftest binary-read-returns-with-what-was-sent
+  (let ((in (%binary-in "(:a 1) (:b 2)" :class '%live-input-stream)))
+    (ok (equal '(:a 1) (read-object in)))
+    (ok (equal '(:b 2) (read-object in)))))

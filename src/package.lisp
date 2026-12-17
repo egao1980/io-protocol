@@ -15,6 +15,7 @@
            #:write-object
            #:make-object-input-stream
            #:make-object-output-stream
-           #:underlying-stream))
+           #:underlying-stream
+           #:object-input-stream-symbols))
 
 (in-package #:io-protocol)

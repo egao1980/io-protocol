@@ -193,11 +193,11 @@ an octet vector of 4 or 16."
     ;; AF_INET6 socket (v4-mapped) and IPv4 socket options fail on macOS.
     ;; Open the socket in the address's own family.
     (let* ((family (if (= 16 (length local-address)) :internet6 :internet))
-           (local (ccl:resolve-address :host (usocket::host-to-hostname local-address)
+           (local (ccl:resolve-address :host (usocket:host-to-hostname local-address)
                                        :port local-port :socket-type :datagram
                                        :address-family family))
            (remote (and remote-address
-                        (ccl:resolve-address :host (usocket::host-to-hostname remote-address)
+                        (ccl:resolve-address :host (usocket:host-to-hostname remote-address)
                                              :port remote-port :socket-type :datagram
                                              :address-family family)))
            (sock (apply #'ccl:make-socket :type :datagram :address-family family
@@ -214,7 +214,7 @@ an octet vector of 4 or 16."
     (flet ((sockaddr (octets port)
              (java:jnew "java.net.InetSocketAddress"
                         (java:jstatic "getByName" "java.net.InetAddress"
-                                      (usocket::host-to-hostname octets))
+                                      (usocket:host-to-hostname octets))
                         port)))
       (let* ((v6 (= 16 (length local-address)))
              (ch (java:jstatic "open" "java.nio.channels.DatagramChannel"
