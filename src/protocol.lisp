@@ -26,28 +26,31 @@
     (object-output-stream trivial-gray-streams:fundamental-binary-output-stream)
   ())
 
+(defmacro define-stream-forwarders (class &body operations)
+  "Each (GRAY-METHOD FUNCTION &rest ARGS) forwards ARGS followed by the
+underlying stream. The Gray method takes the wrapper first."
+  (let ((stream (gensym "STREAM")))
+    `(progn
+       ,@(loop for (method function . args) in operations
+               collect `(defmethod ,method ((,stream ,class) ,@args)
+                          (,function ,@args (underlying-stream ,stream)))))))
+
 ;;; Gray pass-through — character
 
 (defmethod trivial-gray-streams:stream-read-char ((s character-object-input-stream))
   (read-char (underlying-stream s) nil :eof))
 
-(defmethod trivial-gray-streams:stream-unread-char ((s character-object-input-stream) char)
-  (unread-char char (underlying-stream s)))
+(define-stream-forwarders character-object-input-stream
+  (trivial-gray-streams:stream-unread-char unread-char char)
+  (trivial-gray-streams:stream-listen listen))
 
-(defmethod trivial-gray-streams:stream-listen ((s character-object-input-stream))
-  (listen (underlying-stream s)))
-
-(defmethod trivial-gray-streams:stream-write-char ((s character-object-output-stream) char)
-  (write-char char (underlying-stream s)))
+(define-stream-forwarders character-object-output-stream
+  (trivial-gray-streams:stream-write-char write-char char)
+  (trivial-gray-streams:stream-finish-output finish-output)
+  (trivial-gray-streams:stream-force-output force-output))
 
 (defmethod trivial-gray-streams:stream-line-column ((s character-object-output-stream))
   (ignore-errors (trivial-gray-streams:stream-line-column (underlying-stream s))))
-
-(defmethod trivial-gray-streams:stream-finish-output ((s character-object-output-stream))
-  (finish-output (underlying-stream s)))
-
-(defmethod trivial-gray-streams:stream-force-output ((s character-object-output-stream))
-  (force-output (underlying-stream s)))
 
 (defmethod close ((s object-input-stream) &key abort)
   (close (underlying-stream s) :abort abort))
@@ -72,14 +75,10 @@
 (defmethod trivial-gray-streams:stream-read-byte ((s binary-object-input-stream))
   (read-byte (underlying-stream s) nil :eof))
 
-(defmethod trivial-gray-streams:stream-write-byte ((s binary-object-output-stream) byte)
-  (write-byte byte (underlying-stream s)))
-
-(defmethod trivial-gray-streams:stream-finish-output ((s binary-object-output-stream))
-  (finish-output (underlying-stream s)))
-
-(defmethod trivial-gray-streams:stream-force-output ((s binary-object-output-stream))
-  (force-output (underlying-stream s)))
+(define-stream-forwarders binary-object-output-stream
+  (trivial-gray-streams:stream-write-byte write-byte byte)
+  (trivial-gray-streams:stream-finish-output finish-output)
+  (trivial-gray-streams:stream-force-output force-output))
 
 ;;; Object I/O
 
