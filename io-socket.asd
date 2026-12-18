@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.11.0"
+  :version "0.12.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -22,21 +22,20 @@
   :in-order-to ((test-op (test-op "io-socket/tests"))))
 
 (defsystem "io-socket/tls"
-  :description "TLS-STREAM: cl+ssl over a deadline-stream, shared by a reader and a writer thread (SBCL)"
-  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.9") "bordeaux-threads")
+  :description "TLS over a deadline-stream, with a shared reader/writer stream on SBCL"
+  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.20") "bordeaux-threads")
   :pathname "socket"
-  :components ((:file "tls")))
+  :components ((:file "bio") (:file "tls" :if-feature :sbcl)))
 
 (defsystem "io-socket/tests"
-  ;; io-socket/tls and its tests are SBCL only (README, Limits)
-  :depends-on ("io-socket" (:feature :sbcl "io-socket/tls") "rove" "bordeaux-threads"
-               (:feature :sbcl "cl-stack-ssl"))
+  ;; ABCL cannot load OpenSSL 3 yet (cl-stack-ssl#65).
+  :depends-on ("io-socket" (:feature (:not :abcl) "io-socket/tls") "rove" "bordeaux-threads")
   :pathname "tests/socket"
   :serial t
   :components ((:file "package")
                (:file "helpers")
                (:file "socket-test")
-               (:file "tls-test" :if-feature :sbcl)
+               (:file "tls-test" :if-feature (:not :abcl))
                (:file "tls-stress-test" :if-feature :sbcl)
                (:file "connect-stress-test")
                (:file "deadline-test")
