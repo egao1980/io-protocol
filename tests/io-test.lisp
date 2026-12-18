@@ -13,13 +13,17 @@
         (ok (eq :eof (read-object in)))))))
 
 (deftest gray-pass-through-char
-  (with-output-to-string (o)
-    (let ((out (make-object-output-stream o)))
-      (write-char #\Z out)
-      (write-object out 42)))
+  (let* ((sink (make-string-output-stream))
+         (out (make-object-output-stream sink)))
+    (ok (char= #\Z (write-char #\Z out)))
+    (write-object out 42)
+    (ok (string= "Z42 " (get-output-stream-string sink))))
   (with-input-from-string (i "Z 99 ")
     (let ((in (make-object-input-stream i)))
-      (ok (char= #\Z (read-char in)))
+      (ok (listen in))
+      (let ((char (read-char in)))
+        (unread-char char in)
+        (ok (char= #\Z (read-char in))))
       (ok (= 99 (read-object in))))))
 
 (defclass %byte-vector-output-stream
@@ -56,6 +60,31 @@
         until (eq b :eof)
         do (setf (aref seq i) b)
         finally (return i)))
+
+(defclass flush-probe (trivial-gray-streams:fundamental-output-stream)
+  ((calls :initform nil :accessor flush-calls)))
+
+(defmethod trivial-gray-streams:stream-finish-output ((s flush-probe))
+  (push :finish (flush-calls s))
+  nil)
+
+(defmethod trivial-gray-streams:stream-force-output ((s flush-probe))
+  (push :force (flush-calls s))
+  nil)
+
+(deftest gray-output-forwarding
+  (dolist (type '(character (unsigned-byte 8)))
+    (let* ((sink (make-instance 'flush-probe))
+           (out (make-object-output-stream sink :element-type type)))
+      (force-output out)
+      (finish-output out)
+      (ok (equal '(:finish :force) (flush-calls sink))))))
+
+(deftest gray-pass-through-byte
+  (let* ((sink (make-instance '%byte-vector-output-stream))
+         (out (make-object-output-stream sink :element-type '(unsigned-byte 8))))
+    (ok (= 255 (write-byte 255 out)))
+    (ok (equalp #(255) (%buf sink)))))
 
 (deftest binary-round-trip
   (let ((sink (make-instance '%byte-vector-output-stream)))

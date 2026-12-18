@@ -1,5 +1,5 @@
 (defsystem "io-protocol"
-  :version "0.3.1"
+  :version "0.3.2"
   :description "CLOS object streams for cl-stack — ObjectInput/Output: prin1 out, safe read in (no #., no interning)"
   :author "Nikolai Matiushev"
   :license "MIT"
