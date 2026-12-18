@@ -6,6 +6,11 @@ name: Publish checkout
 on:
   workflow_dispatch:
     inputs:
+      systems:
+        description: 'JSON array of systems to publish (empty publishes both)'
+        required: false
+        default: ""
+        type: string
       packager_version:
         description: "Packager image version"
         required: false
@@ -17,9 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system:
-          - io-protocol
-          - io-socket
+        system: ${{ fromJSON(inputs.systems || '["io-protocol","io-socket"]') }}
     uses: egao1980/cl-repository/.github/workflows/publish-source.yml@main
     with:
       system: ${{ matrix.system }}

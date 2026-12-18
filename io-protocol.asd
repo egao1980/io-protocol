@@ -1,12 +1,12 @@
 (defsystem "io-protocol"
-  :version "0.3.0"
+  :version "0.3.1"
   :description "CLOS object streams for cl-stack — ObjectInput/Output: prin1 out, safe read in (no #., no interning)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("trivial-gray-streams" "babel"
                (:version "encoding-protocol" "0.12.3")
                (:version "serdes-protocol" "0.5.0")
-               (:version "sexp-protocol" "0.6.0"))
+               (:version "sexp-protocol" "0.9.0"))
 
   :serial t
   :pathname "src"

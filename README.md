@@ -34,7 +34,8 @@ Binary streams use the same printed text as UTF-8.
 
 - 0.2.0 used plain `read`: `#.` ran code and any symbol was interned. Code that read its own symbols back must now list them in `:symbols`.
 - End of input inside an object is now `io-read-error` (0.2.0: `:eof` on character streams).
-- A binary object stream reads what the underlying stream has ready and waits only for the end of the current object, so `read-object` on a socket returns as soon as the object has arrived. UTF-8 is decoded incrementally; ill-formed octets read as U+FFFD.
+- Since 0.3.1 both readers return `:eof` after trailing whitespace or complete comments, including nested `#| … |#` comments. An unfinished comment signals `io-read-error`.
+- Binary streams decode UTF-8 as the reader requests characters. A socket peer can send a list or quoted string and wait for a reply without sending a newline. A bare number or symbol still needs a delimiter or EOF. Ill-formed octets read as U+FFFD.
 
 
 ## io-socket: deadline-bounded socket streams
