@@ -120,6 +120,17 @@
       (ok (equal '(:a nil t allowed-sym) (read-object in)))
       (ok (eq :eof (read-object in))))))
 
+(deftest-parametrize object-reader-boundaries
+    ((make-input) :ids ("character" "binary")
+     (#'%char-in)
+     (#'%binary-in))
+  (let ((in (funcall make-input "(1) #| outer #| inner |# |# nil #| done |#")))
+    (ok (equal '(1) (read-object in)))
+    (ok (null (read-object in)))
+    (ok (eq :eof (read-object in))))
+  (dolist (bad (list "#| unfinished" "#3000000(0)" (make-string 10001 :initial-element #\1)))
+    (ok (signals (read-object (funcall make-input bad)) 'io-read-error))))
+
 (deftest incomplete-object-at-eof-is-a-read-error
   (dolist (make (list #'%char-in #'%binary-in))
     (ok (signals (read-object (funcall make "(1 2")) 'io-read-error))))
@@ -172,6 +183,30 @@
     (ok (equal (list '(:a 1) 123456 e-acute :eof)
                (%read-all (%binary-in (format nil "(:a 1) 123456 ~s " e-acute)
                                       :class '%trickle-input-stream))))))
+
+(deftest binary-reader-keeps-lookahead
+  (let ((in (%binary-in "42(1)()#| done |#" :class '%trickle-input-stream)))
+    (ok (equal '(42 (1) nil :eof) (%read-all in))))
+  (let* ((source (make-instance '%byte-vector-input-stream
+                                :buffer #(34 226 34 32 49)))
+         (in (make-object-input-stream source :element-type '(unsigned-byte 8))))
+    ;; An incomplete UTF-8 sequence must not swallow the closing quote.
+    (ok (string= (string (code-char #xfffd)) (read-object in)))
+    (ok (= 1 (read-object in)))))
+
+(deftest binary-large-list-one-byte-at-a-time
+  (let* ((count 10000)
+         (text (with-output-to-string (out)
+                 (write-char #\( out)
+                 (dotimes (i count) (write-string "1 " out))
+                 (write-char #\) out)))
+         (in (%binary-in text :class '%trickle-input-stream))
+         (start (get-internal-real-time))
+         (values (read-object in)))
+    (ok (= count (length values)))
+    (ok (every (lambda (value) (eql 1 value)) values))
+    (ok (< (- (get-internal-real-time) start) (* 5 internal-time-units-per-second)))
+    (ok (eq :eof (read-object in)))))
 
 (deftest binary-read-returns-with-what-was-sent
   (let ((in (%binary-in "(:a 1) (:b 2)" :class '%live-input-stream)))
