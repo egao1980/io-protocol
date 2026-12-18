@@ -59,20 +59,25 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
 (defun %idle-end (seconds)
   (and seconds (+ (%now) (%seconds->ticks seconds))))
 
+(defvar *tls-timeout*) ; bound only by WITH-TLS-IO in io-socket/tls
+
 (defun %timed-out (stream class idle-seconds idle-end)
   "Signal CLASS for a wait that ended at IDLE-END or *IO-DEADLINE*, with an
 EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
   (let ((by-deadline (and *io-deadline*
                           (or (null idle-end) (<= *io-deadline* idle-end)))))
     (restart-case
-        (error class :stream stream
-                     :seconds (if by-deadline *io-deadline-seconds* idle-seconds))
+        (let* ((seconds (if by-deadline *io-deadline-seconds* idle-seconds))
+               (timeout (make-condition class :stream stream :seconds seconds)))
+          (when (boundp '*tls-timeout*) (setf *tls-timeout* timeout))
+          (error timeout))
       (extend-deadline (seconds)
         :report "Keep waiting for a number of seconds."
         :interactive (lambda ()
                        (format *query-io* "Seconds: ")
                        (force-output *query-io*)
                        (list (read *query-io*)))
+        (when (boundp '*tls-timeout*) (setf *tls-timeout* nil))
         (when by-deadline
           (%extend-io-deadline seconds))
         (and idle-end

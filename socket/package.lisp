@@ -54,6 +54,7 @@
    #:io-socket-error-cause
    #:extend-deadline
    #:deadline-stream-shutdown
+   #:with-tls-io
    #:tls-stream
    #:wrap-tls
    #:tls-stream-raw
