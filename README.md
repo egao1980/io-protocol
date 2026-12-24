@@ -254,6 +254,7 @@ Per Lisp:
 | CCL | yes | yes | Linux `SO_PEERCRED`, macOS `getpeereid` + `LOCAL_PEERPID`: `:pid :uid :gid` | no | yes *(0.10.0)*: `setsockopt` through `external-call` |
 | ECL | yes, IPv4 only (sb-bsd-sockets datagram socket; IPv6 → `io-unimplemented`) | yes | Linux `SO_PEERCRED` `:pid :uid :gid`; BSD/macOS `getpeereid` `:uid :gid` | no | IPv4 *(0.10.0)*: `setsockopt` through `c-inline` |
 | ABCL | yes | yes (Java 16+) | `(:user name :group name)`: Java's `SO_PEERCRED` gives names, not numbers | no | yes *(0.10.0)*: java.nio `DatagramChannel.join` → `MembershipKey`, `setOption(IP_MULTICAST_*)` |
+| Miser *(0.12.1)* | yes; `SO_BROADCAST` through `miser-socket:socket-option` | no (`io-unimplemented`) | TCP: `io-socket-error`; no Unix sockets | no | no (`io-unimplemented`) |
 
 Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (AF_UNIX, AF_PIPE) in the tests, through `uv` when it is on PATH.
 

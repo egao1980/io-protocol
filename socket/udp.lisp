@@ -620,7 +620,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     #+ecl (/= 0 (%ecl-sockopt-int (sb-bsd-sockets:socket-file-descriptor sock)
                                   +sol-socket+ +so-broadcast+ nil))
     #+abcl (and (java:jcall "getBroadcast" sock) t)
-    #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))))
+    #+miser (and (miser-socket:socket-option sock :broadcast) t)
+    #-(or ccl ecl abcl miser) (progn sock (%unsupported-udp "SO_BROADCAST"))))
 
 #-sbcl
 (defun (setf %portable-broadcast) (value usock)
@@ -630,7 +631,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     #+ecl (%ecl-sockopt-int (sb-bsd-sockets:socket-file-descriptor sock)
                             +sol-socket+ +so-broadcast+ (if value 1 0))
     #+abcl (java:jcall "setBroadcast" sock (if value java:+true+ java:+false+))
-    #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))
+    #+miser (setf (miser-socket:socket-option sock :broadcast) (and value t))
+    #-(or ccl ecl abcl miser) (progn sock (%unsupported-udp "SO_BROADCAST"))
     value))
 
 ;; IPPROTO_IP / IPPROTO_IPV6 option names: Linux, then BSD/macOS and Windows.
