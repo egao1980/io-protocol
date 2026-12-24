@@ -127,7 +127,7 @@ refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
                           :format :bivalent
                           :nodelay nodelay
                           :connect-timeout seconds))))
-            (return (usocket::make-stream-socket :socket sock :stream sock)))
+            (return (usocket:make-stream-socket :socket sock :stream sock)))
         ((or usocket:socket-error usocket:ns-error) (e)
           (setf last e))))))
 
@@ -231,7 +231,7 @@ bounds every wait. NODELAY disables Nagle's algorithm."
   (check-type connect-timeout (or null (real 0)))
   #+sbcl
   (let* ((sock (%connect-sbcl host port connect-timeout nodelay))
-         (usock (usocket::make-stream-socket
+         (usock (usocket:make-stream-socket
                  :socket sock
                  :stream (sb-bsd-sockets:socket-make-stream
                           sock :input t :output t :buffering :full

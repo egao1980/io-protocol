@@ -145,7 +145,7 @@ usocket:stream-usocket, or NIL when the time ran out."
                         :message (format nil "connect to ~a:~a failed: ~a"
                                          (%address-text address) port (%ecl-strerror err)))))
              (setf (sb-bsd-sockets:non-blocking-mode sock) nil)
-             (prog1 (usocket::make-stream-socket
+             (prog1 (usocket:make-stream-socket
                      :socket sock
                      :stream (sb-bsd-sockets:socket-make-stream
                               sock :input t :output t :buffering :full
@@ -277,7 +277,7 @@ a connection to accept. → true when it has."
                     (java:jcall "getChannel" impl))))
       (if ch
           (progn (java:jcall "configureBlocking" ch java:+false+)
-                 (usocket::make-stream-server-socket ch :element-type '(unsigned-byte 8)))
+                 (usocket:make-stream-server-socket ch :element-type '(unsigned-byte 8)))
           usock)))
 
   (defun %abcl-channel-local (ch)
@@ -369,14 +369,14 @@ A local connect does not wait (a full backlog fails at once)."
         #+ccl
         (let ((s (ccl:make-socket :address-family :file :type :stream :connect :active
                                   :remote-filename name :format :binary)))
-          (usocket::make-stream-socket :socket s :stream s))
+          (usocket:make-stream-socket :socket s :stream s))
         #+ecl
         (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream))
               (ok nil))
           (unwind-protect
                (progn
                  (sb-bsd-sockets:socket-connect sock name)
-                 (prog1 (usocket::make-stream-socket
+                 (prog1 (usocket:make-stream-socket
                          :socket sock
                          :stream (sb-bsd-sockets:socket-make-stream
                                   sock :input t :output t :buffering :full
@@ -420,7 +420,7 @@ the two on ECL and ABCL; right after both on CCL, whose MAKE-SOCKET does both).
                                 :local-filename name :backlog backlog :format :binary)))
         (handler-bind ((error (lambda (e) (declare (ignore e)) (ignore-errors (close s)))))
           (apply-mode))
-        (usocket::make-stream-server-socket s :element-type '(unsigned-byte 8)))
+        (usocket:make-stream-server-socket s :element-type '(unsigned-byte 8)))
       #+ecl
       (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream))
             (ok nil))
@@ -429,7 +429,7 @@ the two on ECL and ABCL; right after both on CCL, whose MAKE-SOCKET does both).
                (sb-bsd-sockets:socket-bind sock name)
                (apply-mode)
                (sb-bsd-sockets:socket-listen sock backlog)
-               (prog1 (usocket::make-stream-server-socket sock :element-type '(unsigned-byte 8))
+               (prog1 (usocket:make-stream-server-socket sock :element-type '(unsigned-byte 8))
                  (setf ok t)))
           (unless ok (ignore-errors (sb-bsd-sockets:socket-close sock)))))
       #+abcl
@@ -440,7 +440,7 @@ the two on ECL and ABCL; right after both on CCL, whose MAKE-SOCKET does both).
                (java:jcall "bind" ch (%abcl-unix-address name) backlog)
                (apply-mode)
                (java:jcall "configureBlocking" ch java:+false+)
-               (prog1 (usocket::make-stream-server-socket ch :element-type '(unsigned-byte 8))
+               (prog1 (usocket:make-stream-server-socket ch :element-type '(unsigned-byte 8))
                  (setf ok t)))
           (unless ok (ignore-errors (java:jcall "close" ch)))))
       #-(or ccl ecl abcl)

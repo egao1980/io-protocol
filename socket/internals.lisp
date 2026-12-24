@@ -9,10 +9,7 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defparameter *foreign-internals*
-    '((usocket::make-stream-socket :function)
-      (usocket::make-stream-server-socket :function)
-      (usocket::make-datagram-socket :function)
-      #+(and sbcl) (sb-bsd-sockets::socket-error-errno :function)
+    '(#+(and sbcl) (sb-bsd-sockets::socket-error-errno :function)
       #+sbcl (sb-impl::*deadline* :variable)
       #+sbcl (sb-impl::make-deadline :function)
       #+sbcl (sb-kernel::timeout-seconds :function)
