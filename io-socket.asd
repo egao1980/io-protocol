@@ -29,8 +29,8 @@
 
 (defsystem "io-socket/tests"
   ;; ABCL cannot load OpenSSL 3 yet (cl-stack-ssl#65).
-  :depends-on ("io-socket" (:feature (:not :abcl) "io-socket/tls") "rove"
-               (:version "rove-fixtures" "0.1.1") "bordeaux-threads")
+  :depends-on ("io-socket" (:feature (:not :abcl) "io-socket/tls") (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2") "bordeaux-threads")
   :pathname "tests/socket"
   :serial t
   :components ((:file "package")
