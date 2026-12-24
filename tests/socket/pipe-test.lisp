@@ -76,6 +76,60 @@
                  (ok (eq t (join-within client 5))))
             (close s :abort t)))))))
 
+;; io-protocol#72: a stream with no descriptor carries TLS through memory
+;; BIOs, the transport of every Lisp other than SBCL. (ABCL loads no OpenSSL.)
+#-abcl
+(deftest pipe-carries-tls
+  (let ((ready (tls-ready-p)))
+    (cond
+      ((not (eq ready t)) (skip ready))
+      #-(and sbcl win32)
+      (t (skip "named pipes: SBCL on Windows only"))
+      #+(and sbcl win32)
+      (t
+       (let* ((name (pipe-temp-name))
+              (n 100000)
+              (data (let ((v (octets n)))
+                      (dotimes (i n v) (setf (aref v i) (mod i 251))))))
+         (with-listener* (l (pipe-listen name))
+           (let* ((client
+                    (spawn "pipe tls client"
+                           (lambda ()
+                             (let* ((raw (pipe-connect name :connect-timeout 5
+                                                            :read-timeout 5
+                                                            :write-timeout 5))
+                                    (tls (wrap-tls (with-io-deadline (5)
+                                                     (test-tls-client-stream raw))
+                                                   raw)))
+                               (unwind-protect
+                                    (let ((reply (octets 3)))
+                                      (write-sequence data tls)
+                                      (tls-close-notify tls)
+                                      (list (read-sequence reply tls)
+                                            (coerce reply 'list)
+                                            (read-byte tls nil :eof)
+                                            (tls-stream-ragged-eof-p tls)))
+                                 (close tls :abort t))))))
+                  (s (tls-accept l :certificate (cert-path "server.crt")
+                                   :key (cert-path "server.key")
+                                   :timeout 5 :handshake-timeout 5
+                                   :read-timeout 5 :write-timeout 5))
+                  (got (octets n)))
+             (unwind-protect
+                  (progn
+                    (ok (typep s 'tls-stream))
+                    (ok (null (deadline-stream-fd (tls-stream-raw s))))
+                    (ok (= n (read-sequence got s)))
+                    (ok (equalp data got))
+                    (ok (eq :eof (read-byte s nil :eof)))
+                    (ng (tls-stream-ragged-eof-p s))
+                    (ok (getf (tls-stream-info s) :version))
+                    (write-sequence (octets 3 4) s)
+                    (close s)
+                    (ok (equal '(3 (4 4 4) :eof nil) (join-within client 5))
+                        "the reply, then a clean end of file"))
+               (close s :abort t)))))))))
+
 (deftest pipe-read-timeout-and-shutdown
   (windows-only
     (let ((name (pipe-temp-name)))

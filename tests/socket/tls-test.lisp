@@ -9,6 +9,28 @@
       (progn (cl-stack-ssl:ensure-ssl) t)
     (error (e) (format nil "cl+ssl not usable: ~a" e))))
 
+(defun test-tls-client-stream (raw)
+  "The client TLS handshake on RAW → a cl+ssl stream for WRAP-TLS: over RAW's
+descriptor where it has one (SBCL sockets), else over RAW itself through
+cl+ssl's Lisp BIO (other Lisps, named pipes)."
+  (let ((fd (deadline-stream-fd raw)))
+    (if fd
+        (cl+ssl:make-ssl-client-stream fd :hostname "localhost" :verify nil)
+        (with-tls-io
+          (cl+ssl:make-ssl-client-stream raw :unwrap-stream-p nil
+                                             :hostname "localhost" :verify nil)))))
+
+(defun test-tls-server-stream (raw)
+  "The server side of TEST-TLS-CLIENT-STREAM, with the test certificate."
+  (let ((fd (deadline-stream-fd raw))
+        (certificate (cert-path "server.crt"))
+        (key (cert-path "server.key")))
+    (if fd
+        (cl+ssl:make-ssl-server-stream fd :certificate certificate :key key)
+        (with-tls-io
+          (cl+ssl:make-ssl-server-stream raw :unwrap-stream-p nil
+                                             :certificate certificate :key key)))))
+
 (deftest tls-handshake-against-deaf-listener-is-bounded
   (let ((ready (tls-ready-p)))
     (cond

@@ -9,7 +9,7 @@
 
 (defun unix-temp-path ()
   "A fresh short socket path (sun_path holds 104 octets on macOS)."
-  (let ((dir #+win32 (or (sb-ext:posix-getenv "TEMP") "C:\\Windows\\Temp")
+  (let ((dir #+win32 (or (uiop:getenv "TEMP") "C:\\Windows\\Temp")
              #-win32 "/tmp"))
     (format nil "~a~aios-~d-~d.sock" dir #+win32 "\\" #-win32 "/"
             (test-getpid)
@@ -196,23 +196,21 @@
     (with-unix-test-listener (l (format nil "~c~a" (code-char 0) name))
       (unix-round-trip l name :abstract t))))
 
+;; ABCL loads no OpenSSL: io-socket/tls is not in its test system.
+#-abcl
 (deftest unix-tls-over-unix-socket
-  #-sbcl (skip "io-socket/tls is SBCL only")
-  #+sbcl
   (let ((path (unix-temp-path)))
     (with-unix-test-listener (l path)
       (let* ((client (spawn "unix-test tls client"
                             (lambda ()
                               (let* ((raw (unix-connect path :read-timeout 5 :write-timeout 5))
                                      (tls (wrap-tls (with-io-deadline (5)
-                                                      (cl+ssl:make-ssl-client-stream
-                                                       (deadline-stream-fd raw)
-                                                       :verify nil))
+                                                      (test-tls-client-stream raw))
                                                     raw)))
                                 (unwind-protect
                                      (progn (write-byte 42 tls)
-                                            (force-output tls)
-                                            (read-byte tls))
+                                       (force-output tls)
+                                       (read-byte tls))
                                   (close tls :abort t))))))
              (s (tls-accept l :certificate (cert-path "server.crt")
                               :key (cert-path "server.key")

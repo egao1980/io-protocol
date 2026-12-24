@@ -18,10 +18,7 @@
 until end of file, sharing one TLS-STREAM."
   (let* ((raw (wrap-socket conn :read-timeout 10 :write-timeout 10))
          (tls (wrap-tls (with-io-deadline (5)
-                          (cl+ssl:make-ssl-server-stream
-                           (deadline-stream-fd raw)
-                           :certificate (cert-path "server.crt")
-                           :key (cert-path "server.key")))
+                          (test-tls-server-stream raw))
                         raw))
          (done (list nil))
          (flooder
@@ -81,9 +78,7 @@ while the server floods."
   (let* ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
                                                :read-timeout 5 :write-timeout 3))
          (tls (wrap-tls (with-io-deadline (5)
-                          (cl+ssl:make-ssl-client-stream (deadline-stream-fd raw)
-                                                         :hostname "localhost"
-                                                         :verify nil))
+                          (test-tls-client-stream raw))
                         raw))
          (got 0)
          (sent 0)
@@ -146,11 +141,9 @@ while the server floods."
   (let ((ready (tls-ready-p)))
     (cond
       ((not (eq ready t)) (skip ready))
-      #-sbcl
-      (t (skip "TLS-STREAM is SBCL only"))
-      #+win32
+      #+(and sbcl win32)
       (t (skip "cl+ssl's own handshake waits are not socket-aware on Windows"))
-      #+(and sbcl (not win32))
+      #-(and sbcl win32)
       (t
        (let ((cycles (stress-cycles 30))
              (counts '())
