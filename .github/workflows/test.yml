@@ -18,6 +18,8 @@ jobs:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
     with:
       system: ${{ matrix.system }}
+      # Python cross-checks (Unix sockets, named pipes) run through uv (#33)
+      uv: "true"
 
   # CCL, ECL, ABCL (io-protocol#34): the whole io-socket test-op, UDP and Unix
   # sockets included; TLS and named pipes are SBCL only and skip there.
@@ -30,6 +32,7 @@ jobs:
     with:
       lisp: ${{ matrix.lisp }}
       system: io-socket
+      uv: "true"
 
   # deadline-stream vs usocket fd-stream numbers (io-socket/bench test-op
   # prints them; it never fails on a ratio).
