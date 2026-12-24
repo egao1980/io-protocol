@@ -291,6 +291,9 @@ on it returns (macOS; Linux wakes on shutdown). → the socket, or NIL."
         (setf (sb-bsd-sockets:non-blocking-mode poke) t)
         (%start-local-connect poke (socket-listener-path l))
         poke)))
+  #-win32
+  (defmethod %poke ((listener unix-listener))
+    (%poke-local-listener listener))
 
   (defun %local-connect (name abstract connect-timeout)
     "→ a connected SB-BSD-SOCKETS socket. Unix: a non-blocking connect bounded
@@ -383,7 +386,7 @@ abstract namespace; no file, so no MODE and nothing to remove."
       (error 'io-protocol:io-unimplemented
              :message "io-socket abstract Unix-domain names need SBCL"))
     (%check-portable-name-length name)
-    (make-instance 'socket-listener
+    (make-instance 'unix-listener
                    :socket (%portable-local-listen name backlog mode unlink-stale)
                    :path name
                    :file-id t))
@@ -406,7 +409,7 @@ abstract namespace; no file, so no MODE and nothing to remove."
                    (setf (sb-bsd-sockets:non-blocking-mode sock) t))
                (sb-bsd-sockets:socket-error (e)
                  (%local-error "listen on" name (%errno e) e)))
-             (prog1 (make-instance 'socket-listener
+             (prog1 (make-instance 'unix-listener
                                    :socket (usocket::make-stream-server-socket
                                             sock :element-type '(unsigned-byte 8))
                                    :fd (sb-bsd-sockets:socket-file-descriptor sock)
@@ -426,6 +429,17 @@ removes the socket file)."
   `(let ((,var (unix-listen ,path ,@keys)))
      (unwind-protect (progn ,@body)
        (close-listener ,var))))
+
+(defmethod %release-listener ((listener unix-listener))
+  ;; then remove the socket file this listener made
+  (unwind-protect (call-next-method)
+    #+sbcl (%unlink-listener-file listener)
+    #-sbcl
+    (when (slot-value listener 'file-id)
+      ;; CCL removes it on close itself
+      (setf (slot-value listener 'file-id) nil)
+      (when (eq (%portable-file-kind (socket-listener-path listener)) :socket)
+        (%portable-unlink (socket-listener-path listener))))))
 
 (defun socket-peer-credentials (stream)
   "The process at the other end of the Unix-domain STREAM (a DEADLINE-STREAM, or

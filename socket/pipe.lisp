@@ -371,6 +371,20 @@ still see a byte stream. Windows only; elsewhere IO-PROTOCOL:IO-UNIMPLEMENTED."
       (setf accept-op nil)
       (%close-handle wake-event))))
 
+(defmethod %listener-host ((listener pipe-listener))
+  nil)
+
+(defmethod %listener-port ((listener pipe-listener))
+  nil)
+
+(defmethod %accept ((listener pipe-listener) timeout read-timeout write-timeout nodelay)
+  (declare (ignore nodelay) (ignorable timeout read-timeout write-timeout))
+  #+(and sbcl win32) (%pipe-accept listener timeout read-timeout write-timeout)
+  #-(and sbcl win32) (error 'io-protocol:io-unimplemented :message "named pipes are Windows only"))
+
+(defmethod %release-listener ((listener pipe-listener))
+  (%close-pipe-listener listener))
+
 (defun pipe-connect (name &key connect-timeout read-timeout write-timeout)
   "Connect to the Windows named pipe NAME (\"svc\" means \"\\\\.\\pipe\\svc\").
 → a DEADLINE-STREAM. While every instance is busy the connect waits, bounded

@@ -37,6 +37,10 @@ abstract namespace. NIL for TCP.")
   (:documentation "A listening TCP socket. Made by SOCKET-LISTEN; SOCKET-ACCEPT
 takes connections from it; CLOSE-LISTENER closes it from any thread."))
 
+(defclass unix-listener (socket-listener)
+  ()
+  (:documentation "A listening Unix-domain stream socket. Made by UNIX-LISTEN."))
+
 (defmethod print-object ((l socket-listener) out)
   (print-unreadable-object (l out :type t :identity t)
     (cond ((slot-value l 'closed) (format out "closed"))
@@ -49,25 +53,37 @@ takes connections from it; CLOSE-LISTENER closes it from any thread."))
   (check-type listener socket-listener)
   (not (slot-value listener 'closed)))
 
-(defun socket-listener-port (listener)
-  "The local port: the one chosen by the OS when SOCKET-LISTEN got port 0.
-NIL for a Unix-domain listener."
-  (unless (socket-listener-path listener)
+(defgeneric %listener-port (listener)
+  (:documentation "SOCKET-LISTENER-PORT for each listener kind.")
+  (:method ((listener socket-listener))
     #+abcl
     (let ((ch (usocket:socket (socket-listener-socket listener))))
       (when (%java-channel-p ch)
-        (return-from socket-listener-port (nth-value 1 (%abcl-channel-local ch)))))
-    (usocket:get-local-port (socket-listener-socket listener))))
+        (return-from %listener-port (nth-value 1 (%abcl-channel-local ch)))))
+    (usocket:get-local-port (socket-listener-socket listener)))
+  (:method ((listener unix-listener))
+    nil))
+
+(defun socket-listener-port (listener)
+  "The local port: the one chosen by the OS when SOCKET-LISTEN got port 0.
+NIL for a Unix-domain listener."
+  (%listener-port listener))
+
+(defgeneric %listener-host (listener)
+  (:documentation "SOCKET-LISTENER-HOST for each listener kind.")
+  (:method ((listener socket-listener))
+    #+abcl
+    (let ((ch (usocket:socket (socket-listener-socket listener))))
+      (when (%java-channel-p ch)
+        (return-from %listener-host (values (%abcl-channel-local ch)))))
+    (usocket:get-local-address (socket-listener-socket listener)))
+  (:method ((listener unix-listener))
+    nil))
 
 (defun socket-listener-host (listener)
   "The local address, an octet vector (4 for IPv4, 16 for IPv6). NIL for a
 Unix-domain listener (SOCKET-LISTENER-PATH)."
-  (unless (socket-listener-path listener)
-    #+abcl
-    (let ((ch (usocket:socket (socket-listener-socket listener))))
-      (when (%java-channel-p ch)
-        (return-from socket-listener-host (values (%abcl-channel-local ch)))))
-    (usocket:get-local-address (socket-listener-socket listener))))
+  (%listener-host listener))
 
 (defun socket-listen (host port &key (backlog 128) (reuse-address t))
   "Listen for TCP connections on HOST:PORT. → a SOCKET-LISTENER. HOST is an
@@ -184,6 +200,40 @@ interrupted, or the peer gave up before we took it)."
       #-sbcl
       (%wait-input (socket-listener-socket l) slice))))
 
+(defgeneric %accept (listener timeout read-timeout write-timeout nodelay)
+  (:documentation "SOCKET-ACCEPT for each listener kind, after its argument checks."))
+
+(defmethod %accept ((listener socket-listener) timeout read-timeout write-timeout nodelay)
+  (let ((end (%idle-end timeout))
+        ;; TCP_NODELAY means nothing on a Unix-domain socket
+        (nodelay (and nodelay (not (typep listener 'unix-listener)))))
+    (declare (ignorable nodelay))
+    (loop
+      (when (slot-value listener 'closed)
+        (return nil))
+      #+sbcl
+      (let ((sock (%try-accept listener)))
+        (when sock
+          (when (slot-value listener 'closed)
+            (sb-bsd-sockets:socket-close sock)
+            (return nil))
+          (return (%wrap-accepted sock read-timeout write-timeout nodelay))))
+      (with-time-left (left end nil 'io-accept-timeout timeout)
+        (let ((ready (%accept-wait listener left)))
+          (declare (ignorable ready))
+          #-sbcl
+          (when (and ready (not (slot-value listener 'closed)))
+            (let ((conn (handler-case
+                            (returning-when-closed ((slot-value listener 'closed) nil)
+                              (%portable-accept listener))
+                          (error (e)
+                            (error 'io-socket-error
+                                   :cause e
+                                   :message (format nil "accept failed: ~a" e))))))
+              (when conn
+                (return (wrap-socket conn :read-timeout read-timeout
+                                          :write-timeout write-timeout))))))))))
+
 (defun socket-accept (listener &key timeout read-timeout write-timeout (nodelay t))
   "Take one connection from LISTENER. → a DEADLINE-STREAM with READ-TIMEOUT and
 WRITE-TIMEOUT as its idle windows, or NIL once the listener is closed (also
@@ -195,37 +245,7 @@ algorithm on the new connection."
   (check-type timeout (or null (real 0)))
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
-  #+(and sbcl win32)
-  (when (typep listener 'pipe-listener)
-    (return-from socket-accept
-      (%pipe-accept listener timeout read-timeout write-timeout)))
-  (let ((end (%idle-end timeout)))
-    (loop
-      (when (slot-value listener 'closed)
-        (return nil))
-      #+sbcl
-      (let ((sock (%try-accept listener)))
-        (when sock
-          (when (slot-value listener 'closed)
-            (sb-bsd-sockets:socket-close sock)
-            (return nil))
-          (return (%wrap-accepted sock read-timeout write-timeout
-                                  (and nodelay (null (socket-listener-path listener)))))))
-      (with-time-left (left end nil 'io-accept-timeout timeout)
-        (let ((ready (%accept-wait listener left)))
-          (declare (ignorable ready))
-          #-sbcl
-          (when (and ready (not (slot-value listener 'closed)))
-            (let ((conn (handler-case
-                            (returning-when-closed ((slot-value listener 'closed) nil)
-                                                   (%portable-accept listener))
-                          (error (e)
-                            (error 'io-socket-error
-                                   :cause e
-                                   :message (format nil "accept failed: ~a" e))))))
-              (when conn
-                (return (wrap-socket conn :read-timeout read-timeout
-                                          :write-timeout write-timeout))))))))))
+  (%accept listener timeout read-timeout write-timeout nodelay))
 
 ;;; --- close --------------------------------------------------------------------------
 
@@ -254,49 +274,50 @@ algorithm on the new connection."
           poke))
     (sb-bsd-sockets:socket-error () nil)))
 
+(defgeneric %release-listener (listener)
+  (:documentation "CLOSE-LISTENER for each listener kind, once the closed flag
+is set: wake the waiters, then free what the listener holds."))
+
+#+(and sbcl (not win32))
+(defgeneric %poke (listener)
+  (:documentation "Start one non-blocking connect to LISTENER, so a poll() on it
+returns. → the connecting socket (close it after the waiters left), or NIL.")
+  (:method ((listener socket-listener))
+    (%poke-listener listener)))
+
+(defmethod %release-listener ((listener socket-listener))
+  (let ((poke nil))
+    (declare (ignorable poke))
+    (unwind-protect
+         (progn
+           #+sbcl
+           (let ((impl (usocket:socket (socket-listener-socket listener))))
+             (declare (ignorable impl))
+             #-win32
+             (progn
+               (handler-case (sb-bsd-sockets:socket-shutdown impl :direction :io)
+                 (sb-bsd-sockets:socket-error () nil))
+               (when (plusp (car (slot-value listener 'waiters)))
+                 (setf poke (%poke listener))))
+             #+win32
+             (%wake (slot-value listener 'wake)))
+           (%await-waiters listener 1))
+      #+sbcl (usocket:socket-close (socket-listener-socket listener))
+      #-sbcl (%usocket-close (socket-listener-socket listener) t)
+      #+(and sbcl (not win32))
+      (when poke (sb-bsd-sockets:socket-close poke))
+      #+sbcl
+      (%close-wake (slot-value listener 'wake)))))
+
 (defun close-listener (listener)
   "Stop listening, from any thread. Every SOCKET-ACCEPT waiting on LISTENER
 returns NIL within milliseconds, and later ones return NIL at once; the
 descriptor is freed once the waiters left (at most about a second).
 Connections already accepted stay open. Idempotent. → T."
   (check-type listener socket-listener)
-  (when (and (typep listener 'pipe-listener) (not (slot-value listener 'closed)))
-    (setf (slot-value listener 'closed) t)
-    (%close-pipe-listener listener))
   (unless (slot-value listener 'closed)
     (setf (slot-value listener 'closed) t)
-    (let ((poke nil))
-      (declare (ignorable poke))
-      (unwind-protect
-           (progn
-             #+sbcl
-             (let ((impl (usocket:socket (socket-listener-socket listener))))
-               (declare (ignorable impl))
-               #-win32
-               (progn
-                 (handler-case (sb-bsd-sockets:socket-shutdown impl :direction :io)
-                   (sb-bsd-sockets:socket-error () nil))
-                 (when (plusp (car (slot-value listener 'waiters)))
-                   (setf poke (if (socket-listener-path listener)
-                                  (%poke-local-listener listener)
-                                  (%poke-listener listener)))))
-               #+win32
-               (%wake (slot-value listener 'wake)))
-             (%await-waiters listener 1))
-        #+sbcl (usocket:socket-close (socket-listener-socket listener))
-        #-sbcl (%usocket-close (socket-listener-socket listener) t)
-        #+(and sbcl (not win32))
-        (when poke (sb-bsd-sockets:socket-close poke))
-        #+sbcl
-        (%close-wake (slot-value listener 'wake))
-        #+sbcl
-        (%unlink-listener-file listener)
-        #-sbcl
-        (when (and (socket-listener-path listener) (slot-value listener 'file-id))
-          ;; the socket file this listener made (CCL removes it on close itself)
-          (setf (slot-value listener 'file-id) nil)
-          (when (eq (%portable-file-kind (socket-listener-path listener)) :socket)
-            (%portable-unlink (socket-listener-path listener)))))))
+    (%release-listener listener))
   t)
 
 (defmacro with-listener ((var host port &rest keys) &body body)
