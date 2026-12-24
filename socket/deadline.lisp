@@ -40,6 +40,12 @@ DEADLINE-TIMEOUT, so this identifies our deadline without reading the clock.")
         ((null b) a)
         (t (min a b))))
 
+(defun %seconds-left (end)
+  "Seconds to the earlier of END (an absolute time or NIL) and *IO-DEADLINE*;
+NIL when neither is set. Negative once passed."
+  (let ((stop (%earliest end *io-deadline*)))
+    (and stop (%ticks->seconds (- stop (%now))))))
+
 (defun %extend-io-deadline (seconds)
   "Move the innermost *IO-DEADLINE* (and SBCL's deadline, when one is pending)
 to SECONDS from now."

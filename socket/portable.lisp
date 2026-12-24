@@ -444,9 +444,9 @@ the two on ECL and ABCL; right after both on CCL, whose MAKE-SOCKET does both).
                  (setf ok t)))
           (unless ok (ignore-errors (java:jcall "close" ch)))))
       #-(or ccl ecl abcl)
-      (progn name backlog (apply-mode)
-             (error 'io-protocol:io-unimplemented
-                    :message "io-socket Unix-domain sockets: not on this Lisp"))))
+      (progn name backlog #'apply-mode
+        (error 'io-protocol:io-unimplemented
+               :message "io-socket Unix-domain sockets: not on this Lisp"))))
 
   (defun %portable-local-listen (name backlog mode unlink-stale)
     "UNIX-LISTEN outside SBCL: the same stale-file rules. → a usocket server socket."
@@ -572,5 +572,8 @@ and group names, not numbers: (:user name :group name)."
           (list :user (java:jcall "getName" (java:jcall "user" p))
                 :group (java:jcall "getName" (java:jcall "group" p)))))
       #-(or ccl ecl abcl)
-      (error 'io-protocol:io-unimplemented
-             :message "io-socket peer credentials: not on this Lisp"))))
+      (progn
+        ;; Miser: io-socket makes no Unix-domain sockets there, so a stream is TCP
+        #+miser (when (typep sock 'miser-socket:tcp-socket) (not-local))
+        (error 'io-protocol:io-unimplemented
+               :message "io-socket peer credentials: not on this Lisp")))))

@@ -390,26 +390,69 @@ peer's datagrams are received. → SOCKET."
   "Wait for S's descriptor once, at most until IDLE-END / *IO-DEADLINE* and at
 most +UDP-SLICE+. → the idle end to keep waiting for (after a timeout's
 EXTEND-DEADLINE restart)."
-  (let* ((stop (%earliest idle-end *io-deadline*))
-         (left (and stop (%ticks->seconds (- stop (%now))))))
-    (if (and left (<= left 0))
-        (%timed-out nil class timeout idle-end)
-        (progn
-          (%counting-wait (s)
-            #+sbcl
-            (%sys-wait (udp-socket-fd s) direction
-                       (if left (min left +udp-slice+) +udp-slice+))
-            #-sbcl
-            (let ((slice (if left (min left +udp-portable-slice+) +udp-portable-slice+)))
-              (if (eq direction :input)
-                  (unless (slot-value s 'closed)
-                    (handler-case
-                        (%wait-input (udp-socket-socket s) slice)
-                      (error (e)
-                        (unless (slot-value s 'closed)
-                          (%udp-fail "UDP wait failed" e)))))
-                  (sleep slice))))
-          idle-end))))
+  (with-time-left (left idle-end nil class timeout)
+    (%counting-wait (s)
+      #+sbcl
+      (%sys-wait (udp-socket-fd s) direction
+                 (if left (min left +udp-slice+) +udp-slice+))
+      #-sbcl
+      (let ((slice (if left (min left +udp-portable-slice+) +udp-portable-slice+)))
+        (if (eq direction :input)
+            (unless (slot-value s 'closed)
+              (handler-case
+                  (returning-when-closed ((slot-value s 'closed) nil)
+                                         (%wait-input (udp-socket-socket s) slice))
+                (error (e)
+                  (%udp-fail "UDP wait failed" e))))
+            (sleep slice)))))
+  idle-end)
+
+(defun %udp-payload (buffer start end)
+  "BUFFER[START,END) as octets, BUFFER itself when it is that already."
+  (let ((end (or end (length buffer))))
+    (if (and (typep buffer 'octets) (zerop start) (= end (length buffer)))
+        buffer
+        (coerce (subseq buffer start end) 'octets))))
+
+(defun %udp-destination (socket host port)
+  "→ the address to send to, or NIL for SOCKET's connected peer."
+  (cond (host (check-type port (integer 1 65535))
+              (%udp-address socket host))
+        ((slot-value socket 'connected) nil)
+        (t (error 'io-socket-error
+                  :message "UDP-SEND: no HOST and PORT on an unconnected socket"))))
+
+(defun %udp-send-once (socket data address port)
+  "One send of DATA to ADDRESS:PORT (NIL: the connected peer). → the count, or
+NIL when the kernel's send buffer is full (wait, then try again)."
+  #+sbcl
+  (handler-case
+      (if address
+          (sb-bsd-sockets:socket-send (udp-socket-socket socket) data (length data)
+                                      :address (list address port) :nosignal t)
+          (sb-bsd-sockets:socket-send (udp-socket-socket socket) data (length data)
+                                      :nosignal t))
+    (sb-bsd-sockets:socket-error (e)
+      (let ((errno (%udp-errno e)))
+        (if (%udp-retry-errno-p errno (slot-value socket 'connected))
+            nil
+            (error 'io-socket-error
+                   :code errno :cause e
+                   :message (format nil "UDP send of ~d octets failed: ~a"
+                                    (length data) e))))))
+  ;; usocket's send blocks: it never asks for a wait
+  #-sbcl
+  (handler-case
+      (progn
+        (if address
+            (usocket:socket-send (udp-socket-socket socket) data (length data)
+                                 :host address :port port)
+            (usocket:socket-send (udp-socket-socket socket) data (length data)))
+        (length data))
+    (error (e)
+      (if (slot-value socket 'closed)
+          (error 'io-socket-error :cause e :message "UDP socket is closed")
+          (%udp-fail (format nil "UDP send of ~d octets failed" (length data)) e)))))
 
 (defun udp-send (socket buffer &key host port (start 0) end)
   "Send BUFFER[START,END) (octets) as one datagram to HOST:PORT, or to the
@@ -418,60 +461,49 @@ kernel's send buffer is full, bounded by the write timeout and *IO-DEADLINE*
 (IO-WRITE-TIMEOUT with EXTEND-DEADLINE). A datagram too large for the path, a
 closed socket or a refused peer signal IO-SOCKET-ERROR."
   (%udp-check-open socket)
-  #-sbcl
-  (let* ((end (or end (length buffer)))
-         (data (if (and (typep buffer 'octets) (zerop start) (= end (length buffer)))
-                   buffer
-                   (coerce (subseq buffer start end) 'octets)))
-         (connected (slot-value socket 'connected))
-         (address (cond (host (check-type port (integer 1 65535))
-                              (%udp-address socket host))
-                        (connected nil)
-                        (t (error 'io-socket-error
-                                  :message "UDP-SEND: no HOST and PORT on an unconnected socket")))))
-    (%check-datagram-size socket (length data))
-    (handler-case
-        (if address
-            (usocket:socket-send (udp-socket-socket socket) data (length data)
-                                 :host address :port port)
-            (usocket:socket-send (udp-socket-socket socket) data (length data)))
-      (error (e)
-        (if (slot-value socket 'closed)
-            (error 'io-socket-error :cause e :message "UDP socket is closed")
-            (%udp-fail (format nil "UDP send of ~d octets failed" (length data)) e))))
-    (length data))
-  #+sbcl
-  (let* ((end (or end (length buffer)))
-         (data (if (and (typep buffer 'octets) (zerop start) (= end (length buffer)))
-                   buffer
-                   (coerce (subseq buffer start end) 'octets)))
-         (connected (slot-value socket 'connected))
-         (address (cond (host (check-type port (integer 1 65535))
-                              (list (%udp-address socket host) port))
-                        (connected nil)
-                        (t (error 'io-socket-error
-                                  :message "UDP-SEND: no HOST and PORT on an unconnected socket"))))
+  (let* ((data (%udp-payload buffer start end))
+         (address (%udp-destination socket host port))
          (timeout (udp-socket-write-timeout socket))
          (idle-end (%idle-end timeout)))
     (%check-datagram-size socket (length data))
     (loop
       (%udp-check-open socket)
-      (let ((n (handler-case
-                   (if address
-                       (sb-bsd-sockets:socket-send (udp-socket-socket socket) data (length data)
-                                                   :address address :nosignal t)
-                       (sb-bsd-sockets:socket-send (udp-socket-socket socket) data (length data)
-                                                   :nosignal t))
-                 (sb-bsd-sockets:socket-error (e)
-                   (let ((errno (%udp-errno e)))
-                     (if (%udp-retry-errno-p errno connected)
-                         nil
-                         (error 'io-socket-error
-                                :code errno :cause e
-                                :message (format nil "UDP send of ~d octets failed: ~a"
-                                                 (length data) e))))))))
-        (when n (return n))
-        (setf idle-end (%udp-wait socket :output idle-end 'io-write-timeout timeout))))))
+      (let ((n (%udp-send-once socket data address port)))
+        (when n (return n)))
+      (setf idle-end (%udp-wait socket :output idle-end 'io-write-timeout timeout)))))
+
+(defun %udp-receive-once (socket rbuf)
+  "One non-blocking receive into RBUF. → (values size host port), or NIL when
+no datagram is ready or SOCKET was closed under it."
+  (returning-when-closed ((slot-value socket 'closed) nil)
+    #+sbcl
+    (%sys-recvfrom (udp-socket-fd socket) rbuf (%v6-socket-p socket)
+                   (slot-value socket 'connected))
+    #+ecl
+    (multiple-value-bind (size host port)
+        (%ecl-recvfrom (%ecl-fd (udp-socket-socket socket)) rbuf)
+      (cond ((null size) nil)
+            ((minusp size)
+             (unless (slot-value socket 'closed)
+               (error 'io-socket-error :code (- size)
+                                       :message (format nil "UDP receive failed: errno ~a"
+                                                        (- size)))))
+            (t (values size host port))))
+    #-(or sbcl ecl)
+    (let ((us (udp-socket-socket socket)))
+      (when (handler-case (%wait-input us 0)
+              (error (e) (%udp-fail "UDP wait failed" e)))
+        (multiple-value-bind (buf size host port)
+            (handler-case (usocket:socket-receive us rbuf (length rbuf))
+              (error (e) (%udp-fail "UDP receive failed" e)))
+          (declare (ignore buf))
+          (and size (values size (%octets-host host) port)))))))
+
+(defun %deliver-datagram (buffer start end rbuf size)
+  "Copy what fits of the SIZE octets in RBUF to BUFFER[START,END). → the count."
+  (let ((count (min size (- end start))))
+    (replace buffer rbuf :start1 start :end1 (+ start count))
+    count))
 
 (defun udp-receive (socket buffer &key (start 0) end)
   "Receive one datagram into BUFFER[START,END). → (values count host port size):
@@ -480,71 +512,19 @@ datagram's full SIZE; SIZE > COUNT means the buffer was too short and the rest
 is lost. → NIL once the socket is closed (also when UDP-CLOSE runs in another
 thread while this one waits). The read timeout and *IO-DEADLINE* bound the wait
 (IO-READ-TIMEOUT with EXTEND-DEADLINE)."
-  (let ((end (or end (length buffer))))
-    (when (slot-value socket 'closed)
-      (return-from udp-receive nil))
-    #-sbcl
-    (let* ((rbuf (slot-value socket 'rbuf))
-           (timeout (udp-socket-read-timeout socket))
-           (idle-end (%idle-end timeout)))
-      (loop
+  (let* ((end (or end (length buffer)))
+         (rbuf (slot-value socket 'rbuf))
+         (timeout (udp-socket-read-timeout socket))
+         (idle-end (%idle-end timeout)))
+    (loop
+      (when (slot-value socket 'closed)
+        (return nil))
+      (multiple-value-bind (size host port) (%udp-receive-once socket rbuf)
         (when (slot-value socket 'closed)
           (return nil))
-        #+ecl
-        (multiple-value-bind (size host port)
-            (%ecl-recvfrom (%ecl-fd (udp-socket-socket socket)) rbuf)
-          (cond ((null size))
-                ((minusp size)
-                 (if (slot-value socket 'closed)
-                     (return nil)
-                     (error 'io-socket-error :code (- size)
-                                             :message (format nil "UDP receive failed: errno ~a"
-                                                              (- size)))))
-                (t
-                 (let ((count (min size (- end start))))
-                   (replace buffer rbuf :start1 start :end1 (+ start count))
-                   (return (values count host port size))))))
-        #-ecl
-        (let ((us (udp-socket-socket socket)))
-          (when (handler-case (%wait-input us 0)
-                  (error () nil))
-            (multiple-value-bind (buf size host port)
-                (handler-case (usocket:socket-receive us rbuf (length rbuf))
-                  (error (e)
-                    (if (slot-value socket 'closed)
-                        (return nil)
-                        (%udp-fail "UDP receive failed" e))))
-              (declare (ignore buf))
-              (when (slot-value socket 'closed)
-                (return nil))
-              (let ((count (min size (- end start))))
-                (replace buffer rbuf :start1 start :end1 (+ start count))
-                (return (values count (%octets-host host) port size))))))
-        (setf idle-end (%udp-wait socket :input idle-end 'io-read-timeout timeout))))
-    #+sbcl
-    (let* ((rbuf (slot-value socket 'rbuf))
-           (connected (slot-value socket (quote connected)))
-           (v6 (%v6-socket-p socket))
-           (timeout (udp-socket-read-timeout socket))
-           (idle-end (%idle-end timeout)))
-      (loop
-        (when (slot-value socket 'closed)
-          (return nil))
-        (multiple-value-bind (size host port)
-            (handler-bind ((io-socket-error
-                             (lambda (e)
-                               (declare (ignore e))
-                               ;; a failure caused by our own close
-                               (when (slot-value socket 'closed)
-                                 (return-from udp-receive nil)))))
-              (%sys-recvfrom (udp-socket-fd socket) rbuf v6 connected))
-          (when size
-            (when (slot-value socket 'closed)
-              (return nil))
-            (let ((count (min size (- end start))))
-              (replace buffer rbuf :start1 start :end1 (+ start count))
-              (return (values count host port size)))))
-        (setf idle-end (%udp-wait socket :input idle-end 'io-read-timeout timeout))))))
+        (when size
+          (return (values (%deliver-datagram buffer start end rbuf size) host port size))))
+      (setf idle-end (%udp-wait socket :input idle-end 'io-read-timeout timeout)))))
 
 #+sbcl
 (defun %udp-poke (s)
@@ -620,7 +600,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     #+ecl (/= 0 (%ecl-sockopt-int (sb-bsd-sockets:socket-file-descriptor sock)
                                   +sol-socket+ +so-broadcast+ nil))
     #+abcl (and (java:jcall "getBroadcast" sock) t)
-    #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))))
+    #+miser (and (miser-socket:socket-option sock :broadcast) t)
+    #-(or ccl ecl abcl miser) (progn sock (%unsupported-udp "SO_BROADCAST"))))
 
 #-sbcl
 (defun (setf %portable-broadcast) (value usock)
@@ -630,7 +611,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     #+ecl (%ecl-sockopt-int (sb-bsd-sockets:socket-file-descriptor sock)
                             +sol-socket+ +so-broadcast+ (if value 1 0))
     #+abcl (java:jcall "setBroadcast" sock (if value java:+true+ java:+false+))
-    #-(or ccl ecl abcl) (progn sock (%unsupported-udp "SO_BROADCAST"))
+    #+miser (setf (miser-socket:socket-option sock :broadcast) (and value t))
+    #-(or ccl ecl abcl miser) (progn sock (%unsupported-udp "SO_BROADCAST"))
     value))
 
 ;; IPPROTO_IP / IPPROTO_IPV6 option names: Linux, then BSD/macOS and Windows.

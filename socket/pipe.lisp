@@ -371,6 +371,20 @@ still see a byte stream. Windows only; elsewhere IO-PROTOCOL:IO-UNIMPLEMENTED."
       (setf accept-op nil)
       (%close-handle wake-event))))
 
+(defmethod %listener-host ((listener pipe-listener))
+  nil)
+
+(defmethod %listener-port ((listener pipe-listener))
+  nil)
+
+(defmethod %accept ((listener pipe-listener) timeout read-timeout write-timeout nodelay)
+  (declare (ignore nodelay) (ignorable timeout read-timeout write-timeout))
+  #+(and sbcl win32) (%pipe-accept listener timeout read-timeout write-timeout)
+  #-(and sbcl win32) (error 'io-protocol:io-unimplemented :message "named pipes are Windows only"))
+
+(defmethod %release-listener ((listener pipe-listener))
+  (%close-pipe-listener listener))
+
 (defun pipe-connect (name &key connect-timeout read-timeout write-timeout)
   "Connect to the Windows named pipe NAME (\"svc\" means \"\\\\.\\pipe\\svc\").
 → a DEADLINE-STREAM. While every instance is busy the connect waits, bounded
@@ -394,10 +408,7 @@ IO-SOCKET-ERROR. Windows only; elsewhere IO-PROTOCOL:IO-UNIMPLEMENTED."
               ((/= err +error-pipe-busy+)
                (%pipe-error "connect to" path err))
               (t
-               (let* ((stop (%earliest end *io-deadline*))
-                      (left (and stop (%ticks->seconds (- stop (%now))))))
-                 (if (and left (<= left 0))
-                     (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
-                     (%wait-named-pipe path (if left
-                                                (max 1 (min 1000 (ceiling (* 1000 left))))
-                                                1000))))))))))
+               (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+                 (%wait-named-pipe path (if left
+                                            (max 1 (min 1000 (ceiling (* 1000 left))))
+                                            1000)))))))))

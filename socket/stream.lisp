@@ -7,8 +7,39 @@
 
 (defconstant +buffer-size+ 65536)
 
-(defclass deadline-stream (trivial-gray-streams:fundamental-binary-input-stream
-                           trivial-gray-streams:fundamental-binary-output-stream)
+(defclass buffered-octet-stream (trivial-gray-streams:fundamental-binary-input-stream
+                                 trivial-gray-streams:fundamental-binary-output-stream)
+  ((ibuf :type octets)
+   (ipos :initform 0 :type fixnum)
+   (iend :initform 0 :type fixnum)
+   (obuf :type octets)
+   (opos :initform 0 :type fixnum)
+   (closed :initform nil))
+  (:documentation "The buffered binary Gray stream under DEADLINE-STREAM and
+TLS-STREAM (io-protocol#68): input is ibuf[ipos,iend), output obuf up to opos.
+A subclass gives the buffers (their sizes are its own) and the methods of
+%FILL, %READ-DIRECT, %CHECK-WRITABLE, %DRAIN and %WRITE-DIRECT."))
+
+(defgeneric %fill (stream)
+  (:documentation "Refill STREAM's empty input buffer. → octets now buffered, 0
+at end of file."))
+
+(defgeneric %read-direct (stream octets start end)
+  (:documentation "Read at least one octet straight into OCTETS[START,END), past
+the input buffer. → the count, 0 at end of file."))
+
+(defgeneric %check-writable (stream)
+  (:documentation "Signal IO-SOCKET-ERROR when STREAM takes no more output."))
+
+(defgeneric %drain (stream)
+  (:documentation "Send all of STREAM's buffered output (within its write
+timeout and *IO-DEADLINE*)."))
+
+(defgeneric %write-direct (stream octets start end progress)
+  (:documentation "Send OCTETS[START,END) past the empty output buffer, calling
+PROGRESS with the new start after every send."))
+
+(defclass deadline-stream (buffered-octet-stream)
   ((socket :initarg :socket :reader deadline-stream-socket
            :documentation "The wrapped usocket:stream-usocket.")
    (fd :initarg :fd :initform nil :reader deadline-stream-fd
@@ -18,15 +49,10 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
                  :accessor deadline-stream-read-timeout)
    (write-timeout :initarg :write-timeout :initform nil
                   :accessor deadline-stream-write-timeout)
-   (ibuf :initform (make-array +buffer-size+ :element-type '(unsigned-byte 8))
-         :type octets)
-   (ipos :initform 0 :type fixnum)
-   (iend :initform 0 :type fixnum)
-   (obuf :initform (make-array +buffer-size+ :element-type '(unsigned-byte 8))
-         :type octets)
+   (ibuf :initform (make-array +buffer-size+ :element-type '(unsigned-byte 8)))
+   (obuf :initform (make-array +buffer-size+ :element-type '(unsigned-byte 8)))
    ;; unsent output is obuf[ostart, opos)
    (ostart :initform 0 :type fixnum)
-   (opos :initform 0 :type fixnum)
    ;; set by DEADLINE-STREAM-SHUTDOWN (and CLOSE), from any thread
    (shut :initform nil)
    ;; Windows: a loopback UDP socket every wait also watches (%MAKE-WAKE)
@@ -35,8 +61,7 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
    (pipe :initarg :pipe :initform nil)
    ;; (count): threads now inside a wait on FD; CLOSE lets them leave before
    ;; it frees the descriptor
-   (waiters :initform (list 0))
-   (closed :initform nil)))
+   (waiters :initform (list 0))))
 
 (defmethod print-object ((s deadline-stream) out)
   (print-unreadable-object (s out :type t :identity t)
@@ -45,9 +70,6 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
                   ((slot-value s 'shut) "shut down")
                   (t "open"))
             (slot-value s 'fd))))
-
-(defmethod stream-element-type ((s deadline-stream))
-  '(unsigned-byte 8))
 
 (defun %check-open (s)
   (when (slot-value s 'closed)
@@ -82,6 +104,30 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
           (%extend-io-deadline seconds))
         (and idle-end
              (max idle-end (+ (%now) (%seconds->ticks seconds))))))))
+
+(defmacro with-time-left ((left end stream class timeout) &body wait)
+  "One step of a bounded wait (io-protocol#64). LEFT: seconds to the earlier
+of END (a place: the idle end) and *IO-DEADLINE*, NIL for no limit. None left:
+signal CLASS through %TIMED-OUT, store the idle end its EXTEND-DEADLINE
+restart gives in END, → NIL. Else run WAIT."
+  `(let ((,left (%seconds-left ,end)))
+     (if (and ,left (<= ,left 0))
+         (progn (setf ,end (%timed-out ,stream ,class ,timeout ,end))
+           nil)
+         (progn ,@wait))))
+
+(defmacro returning-when-closed ((closed value) &body body)
+  "Run BODY. An ERROR it signals while the form CLOSED is true (our own close or
+shutdown, from another thread, caused it) returns VALUE from here. Any other
+error goes on untouched: the handlers above see it at its own site, with its
+restarts (io-protocol#67)."
+  (let ((block (gensym "CLOSED")))
+    `(block ,block
+       (handler-bind ((error (lambda (e)
+                               (declare (ignore e))
+                               (when ,closed
+                                 (return-from ,block ,value)))))
+         ,@body))))
 
 ;;; --- one non-blocking step, bounded by an absolute END ------------------------
 ;;; → a count (0 at EOF for reads), or :TIMEOUT once END has passed.
@@ -151,24 +197,23 @@ watched instead)."
     #-ccl
     (when (and left (not (%wait-input sock left)))
       (return-from %read-some :timeout))
-    (handler-case
-        (let ((b (read-byte us nil nil)))
-          (if (null b)
-              0
-              (let ((i start))
-                (setf (aref buf i) b)
-                (incf i)
-                ;; LISTEN is true at EOF on some Lisps: stop at the first NIL.
-                (loop while (and (< i end) (listen us))
-                      do (let ((next (read-byte us nil nil)))
-                           (unless next (return))
-                           (setf (aref buf i) next)
-                           (incf i)))
-                (- i start))))
-      #+ccl
-      (ccl::input-timeout () :timeout)
-      (error (e)
-        (if (slot-value s 'shut) 0 (error e))))))
+    (returning-when-closed ((slot-value s 'shut) 0)
+                           (handler-case
+                               (let ((b (read-byte us nil nil)))
+                                 (if (null b)
+                                     0
+                                     (let ((i start))
+                                       (setf (aref buf i) b)
+                                       (incf i)
+                                       ;; LISTEN is true at EOF on some Lisps: stop at the first NIL.
+                                       (loop while (and (< i end) (listen us))
+                                             do (let ((next (read-byte us nil nil)))
+                                                  (unless next (return))
+                                                  (setf (aref buf i) next)
+                                                  (incf i)))
+                                       (- i start))))
+                             #+ccl
+                             (ccl::input-timeout () :timeout)))))
 
 #+ecl
 (defun %ecl-io-error (s n what)
@@ -230,13 +275,20 @@ shut down), or :TIMEOUT."
       (return-from %write-some :timeout))
     #+ccl
     (setf (ccl:stream-output-timeout us) left)
+    ;; Miser: SO_SNDTIMEO bounds each send(2) of the stream's flush; 0 = none.
+    #+miser
+    (setf (miser-socket:socket-option (usocket:socket (deadline-stream-socket s))
+                                      :send-timeout)
+          (if left (max left 0.001) 0))
     ;; Elsewhere a write is not bounded (README, Limits).
     (handler-case
         (progn (write-sequence buf us :start start :end end)
           (force-output us)
           (- end start))
       #+ccl
-      (ccl::output-timeout () :timeout))))
+      (ccl::output-timeout () :timeout)
+      #+miser
+      (miser-socket:socket-timeout-error () :timeout))))
 
 ;;; --- loops with idle windows and restarts -------------------------------------
 
@@ -284,19 +336,36 @@ Each send restarts the write timeout's idle window."
     (setf ostart 0 opos 0))
   nil)
 
+(defmethod %fill ((s deadline-stream)) (%refill s))
+
+(defmethod %read-direct ((s deadline-stream) octets start end)
+  (%read-into s octets start end))
+
+(defmethod %check-writable ((s deadline-stream))
+  (%check-open s)
+  (%check-not-shut s))
+
+(defmethod %drain ((s deadline-stream)) (%flush s))
+
+(defmethod %write-direct ((s deadline-stream) octets start end progress)
+  (%write-all s octets start end 'io-write-timeout progress))
+
 ;;; --- Gray protocol -------------------------------------------------------------
 
-(defmethod trivial-gray-streams:stream-read-byte ((s deadline-stream))
+(defmethod stream-element-type ((s buffered-octet-stream))
+  '(unsigned-byte 8))
+
+(defmethod trivial-gray-streams:stream-read-byte ((s buffered-octet-stream))
   (with-slots (ibuf ipos iend) s
     (declare (type octets ibuf) (type fixnum ipos iend))
     (when (>= ipos iend)
-      (when (zerop (the fixnum (%refill s)))
+      (when (zerop (the fixnum (%fill s)))
         (return-from trivial-gray-streams:stream-read-byte :eof)))
     (prog1 (aref ibuf ipos)
       (setf ipos (1+ ipos)))))
 
 (defmethod trivial-gray-streams:stream-read-sequence
-    ((s deadline-stream) seq start end &key)
+    ((s buffered-octet-stream) seq start end &key)
   (let ((end (or end (length seq)))
         (i start))
     (declare (type fixnum end i))
@@ -312,65 +381,64 @@ Each send restarts the write timeout's idle window."
                             (replace seq ibuf :start1 i :end1 (+ i n) :start2 ipos))
                         (incf i n)
                         (incf ipos n)))
-                     ((and (typep seq 'octets) (>= (- end i) +buffer-size+))
+                     ((and (typep seq 'octets) (>= (- end i) (length ibuf)))
                       ;; Large request: straight into the caller's vector.
-                      (let ((n (%read-into s seq i end)))
+                      (let ((n (%read-direct s seq i end)))
                         (declare (type fixnum n))
                         (when (zerop n) (return))
                         (incf i n)))
-                     ((zerop (the fixnum (%refill s)))
+                     ((zerop (the fixnum (%fill s)))
                       (return)))))
     i))
 
-(defmethod trivial-gray-streams:stream-write-byte ((s deadline-stream) byte)
+(defmethod trivial-gray-streams:stream-write-byte ((s buffered-octet-stream) byte)
   ;; io-protocol#49: a write to a closed or shut stream fails at once
-  (%check-open s)
-  (%check-not-shut s)
+  (%check-writable s)
   (with-slots (obuf opos) s
     (declare (type octets obuf) (type fixnum opos))
-    (when (>= opos +buffer-size+)
-      (%flush s))
+    (when (>= opos (length obuf))
+      (%drain s))
     (setf (aref obuf opos) byte
           opos (1+ opos))
     byte))
 
 (defmethod trivial-gray-streams:stream-write-sequence
-    ((s deadline-stream) seq start end &key)
-  (%check-open s)
-  (%check-not-shut s)
+    ((s buffered-octet-stream) seq start end &key)
+  (%check-writable s)
   (let ((end (or end (length seq)))
         (start start))
     (declare (type fixnum start end))
     (with-slots (obuf opos) s
       (declare (type octets obuf) (type fixnum opos))
       (loop while (< start end)
-            do (if (and (typep seq 'octets) (>= (- end start) +buffer-size+))
+            do (if (and (typep seq 'octets) (>= (- end start) (length obuf)))
                    ;; Large write: flush what is buffered, then send in place.
                    (progn
-                     (%flush s)
-                     (%write-all s seq start end 'io-write-timeout
-                                 (lambda (new) (setf start new))))
-                   (let ((n (min (- end start) (- +buffer-size+ opos))))
+                     (%drain s)
+                     (%write-direct s seq start end (lambda (new) (setf start new))))
+                   (let ((n (min (- end start) (- (length obuf) opos))))
                      (declare (type fixnum n))
                      (if (typep seq 'octets)
                          (replace obuf (the octets seq) :start1 opos :start2 start :end2 (+ start n))
                          (replace obuf seq :start1 opos :start2 start :end2 (+ start n)))
                      (incf opos n)
                      (incf start n)
-                     (when (>= opos +buffer-size+)
-                       (%flush s)))))))
+                     (when (>= opos (length obuf))
+                       (%drain s)))))))
   seq)
 
-(defmethod trivial-gray-streams:stream-finish-output ((s deadline-stream))
-  (%flush s))
+(defmethod trivial-gray-streams:stream-finish-output ((s buffered-octet-stream))
+  (%drain s))
 
-(defmethod trivial-gray-streams:stream-force-output ((s deadline-stream))
-  (%flush s))
+(defmethod trivial-gray-streams:stream-force-output ((s buffered-octet-stream))
+  (%drain s))
 
-(defmethod trivial-gray-streams:stream-clear-output ((s deadline-stream))
-  (setf (slot-value s 'ostart) 0
-        (slot-value s 'opos) 0)
+(defmethod trivial-gray-streams:stream-clear-output ((s buffered-octet-stream))
+  (setf (slot-value s 'opos) 0)
   nil)
+
+(defmethod trivial-gray-streams:stream-clear-output :after ((s deadline-stream))
+  (setf (slot-value s 'ostart) 0))
 
 (defmethod trivial-gray-streams:stream-listen ((s deadline-stream))
   "True when an octet can be read without waiting. Never blocks."
@@ -475,7 +543,7 @@ the wait at once with T (the next read sees end of file)."
     (or (< ipos iend)
         shut
         (let* ((end (%earliest (%idle-end timeout) *io-deadline*))
-               (left (and end (max 0d0 (%ticks->seconds (- end (%now)))))))
+               (left (let ((l (%seconds-left end))) (and l (max 0d0 l)))))
           (%check-open stream)
           #+(and sbcl win32)
           (when (slot-value stream 'pipe)
@@ -484,20 +552,17 @@ the wait at once with T (the next read sees end of file)."
               (let ((n (%read-some stream (slot-value stream 'ibuf) 0 +buffer-size+ end)))
                 (cond ((eq n :timeout) (or shut nil))
                       (t (setf ipos 0 iend n) t)))))
-          (or (handler-case
-                  (progn
-                    #+sbcl
-                    (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
-                    #+ccl
-                    (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
-                      (or (listen us)
-                          (and (ccl::process-input-wait (ccl::stream-device us :input)
-                                                        (and left (round (* 1000 left))))
-                               t)))
-                    #-(or sbcl ccl)
-                    (%wait-input (deadline-stream-socket stream) left))
-                (error (e)
-                  (if shut t (error e))))
+          (or (returning-when-closed (shut t)
+                                     #+sbcl
+                                     (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
+                                     #+ccl
+                                     (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
+                                       (or (listen us)
+                                           (and (ccl::process-input-wait (ccl::stream-device us :input)
+                                                                         (and left (round (* 1000 left))))
+                                                t)))
+                                     #-(or sbcl ccl)
+                                     (%wait-input (deadline-stream-socket stream) left))
               shut)))))
 
 (defun deadline-stream-shutdown (stream)
@@ -573,19 +638,23 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
   (usocket:socket-shutdown usock :io))
 
 (defun %usocket-close (usock &optional abort)
-  "Close USOCK (a stream or server usocket). ABORT: drop unsent output."
+  "Close USOCK (a stream or server usocket). ABORT: drop unsent output, and a
+socket or stream error from the close is not signalled."
   (declare (ignorable abort))
   #+abcl
   (let ((ch (usocket:socket usock)))
     (when (%java-channel-p ch)
       (java:jcall "close" ch)
       (return-from %usocket-close nil)))
-  #-sbcl
-  (when (and abort (typep usock 'usocket:stream-usocket))
-    (ignore-errors (close (usocket:socket-stream usock) :abort t)))
-  (handler-case (usocket:socket-close usock)
-    (error (e)
-      (unless abort (error e)))))
+  (if abort
+      (handler-case
+          (progn
+            #-sbcl
+            (when (typep usock 'usocket:stream-usocket)
+              (close (usocket:socket-stream usock) :abort t))
+            (usocket:socket-close usock))
+        ((or usocket:socket-error stream-error) () nil))
+      (usocket:socket-close usock)))
 
 (defun wrap-socket (socket &key read-timeout write-timeout)
   "Wrap the connected usocket:stream-usocket SOCKET in a DEADLINE-STREAM. The

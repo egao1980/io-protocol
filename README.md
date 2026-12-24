@@ -40,7 +40,7 @@ Binary streams use the same printed text as UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.12.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, usocket, trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser 0.1.0 by hand (macOS: 65 of 78 tests, no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.12.1`.
 
 Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
@@ -254,6 +254,7 @@ Per Lisp:
 | CCL | yes | yes | Linux `SO_PEERCRED`, macOS `getpeereid` + `LOCAL_PEERPID`: `:pid :uid :gid` | no | yes *(0.10.0)*: `setsockopt` through `external-call` |
 | ECL | yes, IPv4 only (sb-bsd-sockets datagram socket; IPv6 → `io-unimplemented`) | yes | Linux `SO_PEERCRED` `:pid :uid :gid`; BSD/macOS `getpeereid` `:uid :gid` | no | IPv4 *(0.10.0)*: `setsockopt` through `c-inline` |
 | ABCL | yes | yes (Java 16+) | `(:user name :group name)`: Java's `SO_PEERCRED` gives names, not numbers | no | yes *(0.10.0)*: java.nio `DatagramChannel.join` → `MembershipKey`, `setOption(IP_MULTICAST_*)` |
+| Miser *(0.12.1)* | yes; `SO_BROADCAST` through `miser-socket:socket-option` | no (`io-unimplemented`) | TCP: `io-socket-error`; no Unix sockets | no | no (`io-unimplemented`) |
 
 Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (AF_UNIX, AF_PIPE) in the tests, through `uv` when it is on PATH.
 
@@ -266,13 +267,14 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 | CCL | the usocket stream | `ccl:stream-input-timeout` / `stream-output-timeout` set to the remaining time per call |
 | ABCL *(0.9.0)* | the socket's java.nio channel, non-blocking (`SocketChannel.read` / `write`) | a java.nio `Selector`, in slices of at most 0.2 s |
 | ECL | the descriptor: non-blocking `recv` / `send` (`c-inline`) | `poll(2)` in 0.2 s slices |
+| Miser *(0.12.1)* | the usocket stream | reads: `usocket:wait-for-input`; writes: `SO_SNDTIMEO` set to the remaining time per call (`miser-socket:socket-option :send-timeout`) |
 | others | the usocket stream | reads: `usocket:wait-for-input`; **writes are unbounded** |
 | UDP outside SBCL *(0.9.0)* | a usocket datagram socket (ECL *(0.9.1)*: non-blocking `recvfrom` through `c-inline`; CCL and ABCL *(0.10.0)*: opened by io-socket in the address's own family) | `usocket:wait-for-input` in slices of at most 0.1 s (`udp-close` is seen within one) |
 
 ### Limits
 
-- On Lisps other than SBCL, CCL, ECL and ABCL, writes and `close`'s flush are not bounded, and `with-io-deadline` bounds only deadline-stream reads.
-- On CCL a write that times out may have sent part of the data; the count is unknown.
+- On Lisps other than SBCL, CCL, ECL, ABCL and Miser, writes and `close`'s flush are not bounded, and `with-io-deadline` bounds only deadline-stream reads.
+- On CCL and Miser a write that times out may have sent part of the data; the count is unknown. On Miser `SO_SNDTIMEO` bounds each `send(2)`, so a peer that drains slowly can stretch one write past the remaining time.
 - `with-io-deadline` bounds foreign waits (cl+ssl, mutexes) on SBCL only. Inside a deadline-stream wait an outer `sb-sys:with-deadline` set by someone else is not consulted; only the stream's windows and `*io-deadline*` are.
 - `wrap-socket` does not see octets already buffered in the usocket's own stream.
 - A handler for `extend-deadline` bound inside `with-io-deadline` does not see the `:wait` `io-timeout` (SBCL waits bounded through `sb-sys:with-deadline`); bind it outside.

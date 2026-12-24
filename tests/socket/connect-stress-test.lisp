@@ -7,9 +7,9 @@
 
 (defparameter *stress-connects* 500)
 
-(defun call-with-acceptor (fn)
-  "Listen on loopback; a thread accepts and closes connections until FN, called
-with the port, returns. A last plain connect unblocks its accept."
+(deffixture acceptor ()
+  "Listen on loopback; a thread accepts and closes connections until the test
+ends. Yields the port. A last plain connect unblocks its accept."
   (let* ((l (listener :backlog 128))
          (port (listener-port l))
          (stop (list nil))
@@ -21,16 +21,17 @@ with the port, returns. A last plain connect unblocks its accept."
                                   (usocket:socket-accept l :element-type '(unsigned-byte 8)))
                                (error () (sleep 0.01)))))
                   :name "io-socket stress acceptor")))
-    (unwind-protect (funcall fn port)
-      (setf (car stop) t)
-      (ignore-errors (usocket:socket-close (usocket:socket-connect "127.0.0.1" port)))
-      (bt:join-thread thread)
-      (usocket:socket-close l))))
+    (yield port)
+    (setf (car stop) t)
+    (ignore-errors (usocket:socket-close (usocket:socket-connect "127.0.0.1" port)))
+    (bt:join-thread thread)
+    (usocket:socket-close l)))
 
-(defun call-with-garbage (fn)
-  "Call FN while another thread allocates short-lived lists (and so triggers
-GCs). Only the newest list is kept: io-protocol#25, each list used to hold the
-previous one, so the chain grew ~1 GB/s and exhausted the heap on slow runners."
+(deffixture garbage ()
+  "Another thread allocates short-lived lists (and so triggers GCs) while the
+test runs. Only the newest list is kept: io-protocol#25, each list used to hold
+the previous one, so the chain grew ~1 GB/s and exhausted the heap on slow
+runners."
   (let* ((stop (list nil))
          (sink (list nil))
          (thread (bt:make-thread
@@ -38,24 +39,22 @@ previous one, so the chain grew ~1 GB/s and exhausted the heap on slow runners."
                     (loop until (car stop)
                           do (setf (car sink) (make-list 2000))))
                   :name "io-socket stress garbage")))
-    (unwind-protect (funcall fn)
-      (setf (car stop) t)
-      (bt:join-thread thread))))
+    (yield)
+    (setf (car stop) t)
+    (bt:join-thread thread)))
 
 (deftest connect-close-churn-never-fails
   (let ((failures '())
         (count 0))
-    (call-with-acceptor
-     (lambda (port)
-       (call-with-garbage
-        (lambda ()
-          (dotimes (i *stress-connects*)
-            (handler-case
-                (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5)))
-                  (incf count)
-                  (close s :abort t))
-              (error (e)
-                (push (format nil "#~d: ~a" i e) failures))))))))
+    (with-fixtures ((port acceptor) (g garbage))
+      (declare (ignore g))
+      (dotimes (i *stress-connects*)
+        (handler-case
+            (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5)))
+              (incf count)
+              (close s :abort t))
+          (error (e)
+            (push (format nil "#~d: ~a" i e) failures)))))
     (ok (null failures)
         (format nil "~d/~d connects ok, ~d failed~{~%  ~a~}"
                 count *stress-connects* (length failures)
@@ -72,16 +71,15 @@ previous one, so the chain grew ~1 GB/s and exhausted the heap on slow runners."
   ;; io-protocol#25: connects and closes leave nothing live (sockets, buffers,
   ;; finalizers); the garbage thread holds at most one list.
   (let ((rows '()))
-    (call-with-acceptor
-     (lambda (port)
-       (push (live-mb) rows)
-       (call-with-garbage
-        (lambda ()
-          (dotimes (round 3)
-            (dotimes (i *stress-connects*)
-              (close (socket-connect "127.0.0.1" port :connect-timeout 5) :abort t))
-            (push (live-mb) rows))))
-       (push (live-mb) rows)))
+    (with-fixture (port acceptor)
+      (push (live-mb) rows)
+      (with-fixture (g garbage)
+        (declare (ignore g))
+        (dotimes (round 3)
+          (dotimes (i *stress-connects*)
+            (close (socket-connect "127.0.0.1" port :connect-timeout 5) :abort t))
+          (push (live-mb) rows)))
+      (push (live-mb) rows))
     (setf rows (reverse rows))
     (format t "~&  live MB after full GC: start, 3 x ~d connects, end: ~{~,2f~^ ~}~%"
             *stress-connects* rows)

@@ -109,6 +109,27 @@ once RELEASE (a semaphore) is signalled."
           (bt2:signal-semaphore release))
         (ok (eq t (join-within client 5)))))))
 
+(deftest tls-large-read-and-write-in-place
+  ;; io-protocol#68: requests past one TLS record go straight to the caller's
+  ;; vector, both ways
+  (with-tls-ready
+    (with-test-listener (l "127.0.0.1")
+      (let* ((n 200000)
+             (data (let ((v (octets n)))
+                     (dotimes (i n v) (setf (aref v i) (mod i 251)))))
+             (release (bt2:make-semaphore))
+             (client (tls-client-sends (socket-listener-port l) data release :clean t))
+             (s (accept-test-tls l))
+             (got (octets n)))
+        (unwind-protect
+             (progn
+               (ok (= n (read-sequence got s)))
+               (ok (equalp data got))
+               (ok (eq :eof (read-byte s nil :eof))))
+          (close s)
+          (bt2:signal-semaphore release))
+        (ok (eq t (join-within client 5)))))))
+
 (deftest tls-write-after-close-is-a-socket-error
   ;; io-protocol#49 (9)
   (with-tls-ready

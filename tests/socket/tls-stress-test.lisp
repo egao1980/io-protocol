@@ -44,8 +44,9 @@ until end of file, sharing one TLS-STREAM."
       (finished-p flooder 10)
       (close tls :abort t))))
 
-(defun call-with-tls-server (fn)
-  "FN gets the port and the FLOOD cell (true: the server floods)."
+(deffixture tls-server ()
+  "A TLS flood server on loopback. Yields (port flood): FLOOD is a cell, true
+while the server floods."
   (let* ((listener (listener :backlog 16))
          (stop (list nil))
          (flood (list t))
@@ -54,18 +55,18 @@ until end of file, sharing one TLS-STREAM."
             (lambda ()
               (loop until (car stop)
                     do (let ((conn (ignore-errors
-                                    (usocket:socket-accept
-                                     listener :element-type '(unsigned-byte 8)))))
+                                     (usocket:socket-accept
+                                      listener :element-type '(unsigned-byte 8)))))
                          (when conn
                            (unless (ignore-errors (serve-tls-connection conn flood) t)
                              (ignore-errors (usocket:socket-close conn)))))))
             :name "io-socket tls flood server")))
-    (unwind-protect (funcall fn (listener-port listener) flood)
-      (setf (car stop) t)
-      (ignore-errors (usocket:socket-close
-                      (usocket:socket-connect "127.0.0.1" (listener-port listener))))
-      (bt2:join-thread thread)
-      (usocket:socket-close listener))))
+    (yield (list (listener-port listener) flood))
+    (setf (car stop) t)
+    (ignore-errors (usocket:socket-close
+                    (usocket:socket-connect "127.0.0.1" (listener-port listener))))
+    (bt2:join-thread thread)
+    (usocket:socket-close listener)))
 
 (defun wait-until (predicate seconds)
   (loop with end = (+ (now) seconds)
@@ -154,12 +155,12 @@ until end of file, sharing one TLS-STREAM."
        (let ((cycles (stress-cycles 30))
              (counts '())
              (start (now)))
-         (call-with-tls-server
-          (lambda (port flood)
-            (dotimes (i cycles)
-              (let ((outcome (tls-busy-close-cycle port flood)))
-                (unless (eq outcome :ok)
-                  (incf (getf counts outcome 0)))))))
+         (with-fixture (server tls-server)
+           (destructuring-bind (port flood) server
+             (dotimes (i cycles)
+               (let ((outcome (tls-busy-close-cycle port flood)))
+                 (unless (eq outcome :ok)
+                   (incf (getf counts outcome 0)))))))
          (format t "~&;; tls busy-close: ~d cycles in ~,1f s, failures ~s~%"
                  cycles (- (now) start) counts)
          (ok (null counts) (format nil "~d cycles, failures ~s" cycles counts)))))))
