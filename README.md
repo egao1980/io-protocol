@@ -40,7 +40,7 @@ Binary streams use the same printed text as UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser 0.1.0 by hand (macOS: 65 of 78 tests, no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.12.2`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.13.0`.
 
 Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
@@ -92,7 +92,7 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 | `close-listener listener` | From any thread. Every waiting `socket-accept` returns NIL within milliseconds; later ones return NIL at once. Accepted streams stay open. Idempotent. |
 | `with-listener (var host port &rest keys) &body` | `socket-listen`, then `close-listener` on exit. |
 | `socket-listener-port` / `-host` / `-socket` / `-fd`, `open-listener-p` | Local port and address, the usocket, the descriptor (SBCL). |
-| `tls-accept listener &key certificate key password cipher-list timeout (handshake-timeout 10) read-timeout write-timeout nodelay` | In `io-socket/tls` (SBCL): accept, then the server TLS handshake bounded by HANDSHAKE-TIMEOUT and `*io-deadline*` → a `tls-stream`, or NIL once closed. A failed handshake closes that connection and signals; the listener stays open. |
+| `tls-accept listener &key certificate key password cipher-list timeout (handshake-timeout 10) read-timeout write-timeout nodelay` | In `io-socket/tls` (every Lisp that loads OpenSSL, 0.13.0; SBCL only before): accept, then the server TLS handshake bounded by HANDSHAKE-TIMEOUT and `*io-deadline*` → a `tls-stream`, or NIL once closed. A failed handshake closes that connection and signals; the listener stays open. |
 
 **Waking a waiting accept.** On Linux a `close()` of a listening descriptor does not wake a thread waiting in `poll()` or `accept()` on it. `close-listener` marks the listener closed, then wakes the waiters before it frees the descriptor: `shutdown(2)` (wakes `poll()` on Linux), one non-blocking connect to the listener itself (macOS, BSD), and on Windows a datagram to the listener's loopback wake socket. Waits also run in slices of at most 0.5 s as a fallback.
 
@@ -174,17 +174,23 @@ To keep waiting past the deadline, bind the `extend-deadline` handler outside `w
 
 Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descriptor it did not open).
 
-**One TLS connection, two threads: `io-socket/tls`.** OpenSSL does not let two threads use one `SSL*` at once, and cl+ssl's stream has no lock: a reader thread and a writer thread sharing it over the non-blocking descriptor corrupt the connection (internal errors, bad record MACs, memory faults; io-protocol#12). A lock around cl+ssl's calls does not help either, since cl+ssl waits for the socket inside the call and a reader waiting for the peer would block every write. System **`io-socket/tls`** (SBCL) adds `wrap-tls`: every `SSL_read` / `SSL_write` runs under one lock, and the socket waits run outside it through io-socket, so the stream's read / write timeouts and `*io-deadline*` bound them (`io-read-timeout` / `io-write-timeout`, `extend-deadline`), and `deadline-stream-shutdown` of the raw stream wakes them.
+**One TLS connection, two threads: `io-socket/tls`.** OpenSSL does not let two threads use one `SSL*` at once, and cl+ssl's stream has no lock: a reader thread and a writer thread sharing it over the non-blocking descriptor corrupt the connection (internal errors, bad record MACs, memory faults; io-protocol#12). A lock around cl+ssl's calls does not help either, since cl+ssl waits for the socket inside the call and a reader waiting for the peer would block every write. System **`io-socket/tls`** adds `wrap-tls`: every `SSL_read` / `SSL_write` runs under one lock and never waits, and the waits run outside it through io-socket, so the stream's read / write timeouts and `*io-deadline*` bound them (`io-read-timeout` / `io-write-timeout`, `extend-deadline`), and `deadline-stream-shutdown` of the raw stream ends them.
 
 ```lisp
 (asdf:load-system "io-socket/tls")
 
 (let* ((raw (stack-io-socket:socket-connect host 443 :connect-timeout 5
                                                      :read-timeout 30 :write-timeout 10))
+       (fd (stack-io-socket:deadline-stream-fd raw))
        (tls (stack-io-socket:wrap-tls
              (stack-io-socket:with-io-deadline (10)
-               (cl+ssl:make-ssl-client-stream (stack-io-socket:deadline-stream-fd raw)
-                                              :hostname host))
+               (if fd
+                   ;; SBCL sockets: cl+ssl on the descriptor
+                   (cl+ssl:make-ssl-client-stream fd :hostname host)
+                   ;; no descriptor (other Lisps, named pipes): on RAW itself
+                   (stack-io-socket:with-tls-io
+                     (cl+ssl:make-ssl-client-stream raw :unwrap-stream-p nil
+                                                        :hostname host))))
              raw)))
   ;; one reader thread and one writer thread may now use TLS concurrently;
   ;; (stack-io-socket:deadline-stream-shutdown raw) from any thread makes the
@@ -192,15 +198,23 @@ Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descri
   ...)
 ```
 
+**Two transports** *(0.13.0, io-protocol#72; before, `tls-stream` and `tls-accept` existed on SBCL only)*. `wrap-tls` picks by the raw stream:
+
+- **Descriptor** (`deadline-stream-fd` is set: SBCL sockets). The SSL object reads and writes the non-blocking descriptor; a thread that gets `WANT_READ` / `WANT_WRITE` waits for the descriptor.
+- **Memory BIOs** (no descriptor: CCL, ECL, Miser; Windows named pipes on SBCL). The handshake runs through cl+ssl's Lisp BIO on the raw stream; `wrap-tls` then gives the SSL object two memory BIOs, and ciphertext moves between them and the raw stream with the raw stream's own bounded reads and writes. One thread at a time reads the transport and one writes it, neither under the SSL lock, so a reader waiting for the peer never blocks the writer. Ciphertext a timed-out write leaves is kept and sent by the next write, flush or `close`. A transport that ends or fails while the SSL object waits for input is reported as OpenSSL's socket BIO reports it: `SSL_ERROR_SYSCALL`, a ragged end of file or a `tls-io-error` whose queue holds the transport error's text.
+
+`tls-accept` makes the handshake the same way, so server code is the same on every Lisp.
+
 | API (`io-socket/tls`) | |
 |-----|--|
-| `wrap-tls ssl-stream raw` | → `tls-stream`, a binary Gray stream. SSL-STREAM is a cl+ssl client or server stream just made over `(deadline-stream-fd raw)`; use only the `tls-stream` afterwards. |
+| `wrap-tls ssl-stream raw` | → `tls-stream`, a binary Gray stream. SSL-STREAM is a cl+ssl client or server stream just made over `(deadline-stream-fd raw)`, or, where RAW has no descriptor, over RAW itself (`:unwrap-stream-p nil`, inside `with-tls-io`); use only the `tls-stream` afterwards. |
 | `tls-stream-raw` / `tls-stream-ssl-stream` | The `deadline-stream` and the wrapped cl+ssl stream. |
-| `close tls &key abort` | Flush (unless ABORT), one `close_notify` without waiting for the peer's, free the `SSL*`, close RAW. A waiting reader reads end of file. |
+| `close tls &key abort` | Flush (unless ABORT), one `close_notify` without waiting for the peer's (it waits, within the close timeout, for a full send buffer), free the `SSL*`, close RAW. A waiting reader reads end of file. |
+| `tls-close-notify tls` | *(0.13.0)* A TLS half close: flush, then `close_notify`, within the write timeout and `*io-deadline*`. The peer reads a clean end of file; TLS takes no more output (a write signals `tls-error`) and still reads what the peer sends. `close` frees it as before. A second call sends nothing. |
 | `wrap-tls … &key strict-eof`, `tls-accept … &key strict-eof` | *(0.7.0)* How a peer that closes without `close_notify` (a ragged EOF) reads: NIL (default, `*tls-strict-eof*`) end of file; T `tls-ragged-eof-error`. |
 | `tls-stream-ragged-eof-p tls` | *(0.7.0)* True once the peer closed without `close_notify`. |
 
-At most one reader thread and one writer thread at a time. The handshake itself is cl+ssl's (single thread, bounded by `with-io-deadline` on Unix). The SSL calls after it go through cl-stack-ssl's SSL I/O surface (3.5.9.5+), with no cl+ssl internals; an SSL failure other than end of file signals `cl-stack-ssl:ssl-io-error`.
+At most one reader thread and one writer thread at a time. The handshake itself is cl+ssl's (single thread; on a descriptor bounded by `with-io-deadline` on Unix, on the raw stream by its timeouts and `with-io-deadline` everywhere). The SSL calls after it go through cl-stack-ssl's SSL I/O surface (3.5.9.5+; the memory BIOs 3.5.9.20), with no cl+ssl internals; an SSL failure other than end of file signals `cl-stack-ssl:ssl-io-error`.
 
 **TLS conditions** *(0.7.0, io-protocol#27).* Every TLS failure is an `io-socket-error` (so an `io-protocol:io-error` and a `stream-error`) with the SSL condition as `io-socket-error-cause`:
 
@@ -243,7 +257,7 @@ Per OS:
 
 - **Linux**: abstract names with `:abstract t` or a leading NUL (Python's spelling); no file, no MODE.
 - **macOS / BSD**: paths up to 103 octets; `close-listener` wakes accept with one connect to the path.
-- **Windows** (10 1803+): AF_UNIX through a small sb-bsd-sockets class (SBCL leaves it out there); MODE is ignored (the file takes its directory's ACL). Named pipes use overlapped `ReadFile` / `WriteFile` / `ConnectNamedPipe`, waits on the I/O event plus a wake event (`deadline-stream-shutdown`, `close-listener`) in slices of at most 1 s, `CancelIoEx` on timeout. TLS needs a socket descriptor, so it does not run over a pipe.
+- **Windows** (10 1803+): AF_UNIX through a small sb-bsd-sockets class (SBCL leaves it out there); MODE is ignored (the file takes its directory's ACL). Named pipes use overlapped `ReadFile` / `WriteFile` / `ConnectNamedPipe`, waits on the I/O event plus a wake event (`deadline-stream-shutdown`, `close-listener`) in slices of at most 1 s, `CancelIoEx` on timeout. TLS runs over a pipe through memory BIOs *(0.13.0; before, it needed a socket descriptor)*.
 - Other Lisps *(0.9.0)*: CCL `make-socket :address-family :file`, ECL sb-bsd-sockets `local-socket`, ABCL java.nio `SocketChannel` / `ServerSocketChannel` on a `UnixDomainSocketAddress` (Java 16+). Same stale-file rules and MODE (CCL applies MODE right after `listen()`: its `make-socket` binds and listens in one call). No abstract names (`io-unimplemented`). Named pipes are SBCL only (Windows).
 
 Per Lisp:
@@ -280,7 +294,7 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 - A handler for `extend-deadline` bound inside `with-io-deadline` does not see the `:wait` `io-timeout` (SBCL waits bounded through `sb-sys:with-deadline`); bind it outside.
 - After `close` from another thread the descriptor is freed; a waiter woken by it returns end of file even if its next system call fails on the closed descriptor. Prefer `deadline-stream-shutdown` from the other thread and `close` from the owner.
 - Windows: if the per-stream wake socket cannot be created, a shutdown wakes a waiter at the next 1 s `select()` slice.
-- The shared reader/writer `tls-stream` in `io-socket/tls` requires SBCL. The Lisp BIO path above also works on CCL and ECL. ABCL cannot currently load the SSL dependency ([cl-stack-ssl#65](https://github.com/egao1980/cl-stack-ssl/issues/65)).
+- `io-socket/tls` loads on every Lisp that loads OpenSSL *(0.13.0)*. ABCL cannot currently load the SSL dependency ([cl-stack-ssl#65](https://github.com/egao1980/cl-stack-ssl/issues/65)). On the memory-BIO transport a handshake timeout (`tls-accept`, or cl+ssl inside `with-tls-io`) has no `extend-deadline` restart, and a `tls-stream`'s waits are as prompt as the raw stream's on that Lisp (see Mechanism per platform; a write is bounded only where the raw stream's writes are).
 - UDP outside SBCL *(0.9.0)*: on ECL `reuse-address` is set after bind, so it does not help a second bind (CCL and ABCL set it before bind since 0.10.0); ABCL multicast needs an interface: with none given, `udp-join-group` takes the first one that is up and does multicast (loopback only when there is no other); ECL multicast is IPv4 only, as its UDP; `udp-connect` on an open socket re-opens it on the same local port, connected (datagrams already queued are dropped); ECL: IPv4 only for UDP, TCP connect and TCP listen; an IPv6 address signals `io-unimplemented` *(0.10.1; 0.10.0 gave `io-socket-error`)*. On SBCL a receive on a connected UDP socket outside Linux may take up to 0.5 s to notice `udp-close`.
 - Outside SBCL `deadline-stream-pending-input` has no kernel count: it pulls what is readable into the stream's buffer and returns `(values buffered nil)`.
 - usocket 0.8.9 gaps met on the way (worked around here): ABCL `wait-for-input` with a timeout under 1 ms waits forever; ABCL and ECL have no `:broadcast` socket option and CCL reads it back wrong; CCL and ABCL open every datagram socket as a dual-stack IPv6 one, even for an IPv4 address, so IPv4 multicast options fail on macOS (0.10.0 opens it in the address's own family); no multicast API on any Lisp; CCL's `socket-connect` tries an IPv6 socket, then an IPv4 one, so a refused `::1` came back as `ns-host-not-found-error` with no code (0.10.1 connects in the address's own family: `connection-refused-error`, code ECONNREFUSED); ECL's timed `socket-connect` fails with EINVAL, it cannot open an unconnected datagram socket, its `socket-receive` leaves the datagram queued (each receive returns the first one again), and its socket streams block on a deaf peer (writes and `close`).

@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.12.2"
+  :version "0.13.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -22,10 +22,10 @@
   :in-order-to ((test-op (test-op "io-socket/tests"))))
 
 (defsystem "io-socket/tls"
-  :description "TLS over a deadline-stream, with a shared reader/writer stream on SBCL"
+  :description "TLS over a deadline-stream: cl+ssl's Lisp BIO with io-socket timeouts, and a shared reader/writer TLS stream"
   :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.20") "bordeaux-threads")
   :pathname "socket"
-  :components ((:file "bio") (:file "tls" :if-feature :sbcl)))
+  :components ((:file "bio") (:file "tls")))
 
 (defsystem "io-socket/tests"
   ;; ABCL cannot load OpenSSL 3 yet (cl-stack-ssl#65).
@@ -37,11 +37,11 @@
                (:file "helpers")
                (:file "socket-test")
                (:file "tls-test" :if-feature (:not :abcl))
-               (:file "tls-stress-test" :if-feature :sbcl)
+               (:file "tls-stress-test" :if-feature (:not :abcl))
                (:file "connect-stress-test")
                (:file "deadline-test")
                (:file "listen-test")
-               (:file "tls-eof-test" :if-feature :sbcl)
+               (:file "tls-eof-test" :if-feature (:not :abcl))
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")

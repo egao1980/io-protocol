@@ -6,12 +6,9 @@
 
 (defmacro with-tls-ready (&body body)
   `(let ((ready (tls-ready-p)))
-     (cond
-       ((not (eq ready t)) (skip ready))
-       #-sbcl
-       (t (skip "io-socket/tls is SBCL only"))
-       #+sbcl
-       (t ,@body))))
+     (if (eq ready t)
+         (progn ,@body)
+         (skip ready))))
 
 (defun tls-client-sends (port octets release &key (clean nil))
   "In a thread: connect to PORT over TLS, send OCTETS, then end the
@@ -24,17 +21,12 @@ once RELEASE (a semaphore) is signalled."
          (lambda ()
            (let* ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
                                                         :read-timeout 5 :write-timeout 5))
-                  (tls (wrap-tls (with-io-deadline (5)
-                                   (cl+ssl:make-ssl-client-stream
-                                    (deadline-stream-fd raw)
-                                    :hostname "localhost" :verify nil))
-                                 raw)))
+                  (tls (wrap-tls (with-io-deadline (5) (test-tls-client-stream raw)) raw)))
              (write-sequence octets tls)
              (force-output tls)
              (if clean
                  ;; close_notify alone; CLOSE would also free the socket
-                 (bt2:with-lock-held ((slot-value tls 'io-socket::lock))
-                   (cl-stack-ssl:ssl-shutdown (slot-value tls 'io-socket::handle)))
+                 (tls-close-notify tls)
                  (usocket:socket-shutdown (deadline-stream-socket raw) :output))
              (bt2:wait-on-semaphore release :timeout 10)
              (close tls :abort t)
@@ -109,6 +101,44 @@ once RELEASE (a semaphore) is signalled."
           (bt2:signal-semaphore release))
         (ok (eq t (join-within client 5)))))))
 
+(deftest tls-close-notify-is-a-half-close
+  ;; io-protocol#72: close_notify ends our output; the peer reads a clean end
+  ;; of file and may still answer
+  (with-tls-ready
+    (with-test-listener (l "127.0.0.1")
+      (let* ((port (socket-listener-port l))
+             (client
+               (spawn "tls client"
+                      (lambda ()
+                        (let* ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
+                                                                     :read-timeout 5
+                                                                     :write-timeout 5))
+                               (tls (wrap-tls (with-io-deadline (5)
+                                                (test-tls-client-stream raw))
+                                              raw)))
+                          (unwind-protect
+                               (progn
+                                 (write-sequence (octets 2 9) tls)
+                                 (tls-close-notify tls)
+                                 (tls-close-notify tls)
+                                 (list (typep (nth-value 0 (timed (write-byte 1 tls)
+                                                             (force-output tls)))
+                                              'io-socket-error)
+                                       (read-byte tls nil :eof)
+                                       (read-byte tls nil :eof)))
+                            (close tls :abort t))))))
+             (s (accept-test-tls l :strict-eof t)))
+        (unwind-protect
+             (progn
+               (ok (equal '(9 9) (handler-case (read-all s) (error (e) e)))
+                   "the octets before close_notify, then end of file")
+               (ng (tls-stream-ragged-eof-p s))
+               (write-byte 5 s)
+               (close s)
+               (ok (equal '(t 5 :eof) (join-within client 5))
+                   "after close_notify: a write is an io-socket-error, reads go on"))
+          (close s :abort t))))))
+
 (deftest tls-large-read-and-write-in-place
   ;; io-protocol#68: requests past one TLS record go straight to the caller's
   ;; vector, both ways
@@ -177,11 +207,7 @@ once RELEASE (a semaphore) is signalled."
                               (let* ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
                                                                            :read-timeout 5
                                                                            :write-timeout 5))
-                                     (tls (wrap-tls (with-io-deadline (5)
-                                                      (cl+ssl:make-ssl-client-stream
-                                                       (deadline-stream-fd raw)
-                                                       :hostname "localhost" :verify nil))
-                                                    raw)))
+                                     (tls (wrap-tls (with-io-deadline (5) (test-tls-client-stream raw)) raw)))
                                 (sleep 0.2)   ; let the session tickets arrive unread
                                 (close tls :abort t)
                                 t))))

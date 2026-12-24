@@ -86,6 +86,7 @@
    #:udp-broadcast
    #:udp-join-group
    #:udp-leave-group
-   #:udp-set-multicast))
+   #:udp-set-multicast
+   #:tls-close-notify))
 
 (in-package #:io-socket)
