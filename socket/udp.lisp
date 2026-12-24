@@ -390,26 +390,22 @@ peer's datagrams are received. → SOCKET."
   "Wait for S's descriptor once, at most until IDLE-END / *IO-DEADLINE* and at
 most +UDP-SLICE+. → the idle end to keep waiting for (after a timeout's
 EXTEND-DEADLINE restart)."
-  (let* ((stop (%earliest idle-end *io-deadline*))
-         (left (and stop (%ticks->seconds (- stop (%now))))))
-    (if (and left (<= left 0))
-        (%timed-out nil class timeout idle-end)
-        (progn
-          (%counting-wait (s)
-            #+sbcl
-            (%sys-wait (udp-socket-fd s) direction
-                       (if left (min left +udp-slice+) +udp-slice+))
-            #-sbcl
-            (let ((slice (if left (min left +udp-portable-slice+) +udp-portable-slice+)))
-              (if (eq direction :input)
+  (with-time-left (left idle-end nil class timeout)
+    (%counting-wait (s)
+      #+sbcl
+      (%sys-wait (udp-socket-fd s) direction
+                 (if left (min left +udp-slice+) +udp-slice+))
+      #-sbcl
+      (let ((slice (if left (min left +udp-portable-slice+) +udp-portable-slice+)))
+        (if (eq direction :input)
+            (unless (slot-value s 'closed)
+              (handler-case
+                  (%wait-input (udp-socket-socket s) slice)
+                (error (e)
                   (unless (slot-value s 'closed)
-                    (handler-case
-                        (%wait-input (udp-socket-socket s) slice)
-                      (error (e)
-                        (unless (slot-value s 'closed)
-                          (%udp-fail "UDP wait failed" e)))))
-                  (sleep slice))))
-          idle-end))))
+                    (%udp-fail "UDP wait failed" e)))))
+            (sleep slice)))))
+  idle-end)
 
 (defun udp-send (socket buffer &key host port (start 0) end)
   "Send BUFFER[START,END) (octets) as one datagram to HOST:PORT, or to the

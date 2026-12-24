@@ -171,13 +171,10 @@ refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
 → SOCK, or NIL with the SO_ERROR code when it failed."
   (let ((fd (sb-bsd-sockets:socket-file-descriptor sock)))
     (loop
-      (let* ((stop (%earliest end *io-deadline*))
-             (left (and stop (%ticks->seconds (- stop (%now))))))
-        (cond ((and left (<= left 0))
-               (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
-              ((%sys-wait fd :connect left)
-               (let ((code (sb-bsd-sockets:sockopt-error sock)))
-                 (return (if (zerop code) (values sock nil) (values nil code))))))))))
+      (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+        (when (%sys-wait fd :connect left)
+          (let ((code (sb-bsd-sockets:sockopt-error sock)))
+            (return (if (zerop code) (values sock nil) (values nil code)))))))))
 
 #+sbcl
 (defun %connect-sbcl (host port connect-timeout nodelay)
@@ -243,23 +240,20 @@ bounds every wait. NODELAY disables Nagle's algorithm."
   #-sbcl
   (let ((end (%idle-end connect-timeout)))
     (loop
-      (let* ((stop (%earliest end *io-deadline*))
-             (left (and stop (%ticks->seconds (- stop (%now))))))
-        (if (and left (<= left 0))
-            (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
-            (handler-case
-                (let ((us #+ecl (%ecl-connect-host host port left nodelay)
-                          #+ccl (%ccl-connect-host host port left nodelay)
-                          #-(or ecl ccl) (%generic-connect-host host port left nodelay)))
-                  (if us
-                      (return (wrap-socket us :read-timeout read-timeout
-                                              :write-timeout write-timeout))
-                      (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))))
-              (usocket:timeout-error ()
-                (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
-              ((or usocket:socket-error usocket:ns-error) (e)
-                (error 'io-socket-error
-                       :code (and (typep e 'usocket:connection-refused-error) +econnrefused+)
-                       :cause e
-                       :message (format nil "connect to ~a:~a failed: ~a"
-                                        (%address-text host) port e)))))))))
+      (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+        (handler-case
+            (let ((us #+ecl (%ecl-connect-host host port left nodelay)
+                      #+ccl (%ccl-connect-host host port left nodelay)
+                      #-(or ecl ccl) (%generic-connect-host host port left nodelay)))
+              (if us
+                  (return (wrap-socket us :read-timeout read-timeout
+                                          :write-timeout write-timeout))
+                  (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))))
+          (usocket:timeout-error ()
+            (setf end (%timed-out nil 'io-connect-timeout connect-timeout end)))
+          ((or usocket:socket-error usocket:ns-error) (e)
+            (error 'io-socket-error
+                   :code (and (typep e 'usocket:connection-refused-error) +econnrefused+)
+                   :cause e
+                   :message (format nil "connect to ~a:~a failed: ~a"
+                                    (%address-text host) port e))))))))

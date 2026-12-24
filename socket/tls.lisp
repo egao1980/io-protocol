@@ -235,11 +235,8 @@ for reads, once the raw stream is shut down or this one closed."
             (case r
               (:closed (stopped))
               ((:want-read :want-write)
-               (let* ((deadline (%earliest idle-end *io-deadline*))
-                      (left (and deadline (%ticks->seconds (- deadline (%now))))))
-                 (if (and left (<= left 0))
-                     (setf idle-end (%timed-out s class timeout idle-end))
-                     (%counting-wait (raw) (%sys-wait fd (if (eq r :want-read) :input :output) left wake)))))
+               (with-time-left (left idle-end s class timeout)
+                 (%counting-wait (raw) (%sys-wait fd (if (eq r :want-read) :input :output) left wake))))
               (t (return r)))))))))
 
 (defun %tls-check-open (s)

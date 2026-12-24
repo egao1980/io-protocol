@@ -314,11 +314,8 @@ blocking connect (a local AF_UNIX connect does not wait), then non-blocking."
                           (%finish-connect sock connect-timeout end)
                         (if ready (return) (%local-error "connect to" name code))))
                      (:again
-                      (let* ((stop (%earliest end *io-deadline*))
-                             (left (and stop (%ticks->seconds (- stop (%now))))))
-                        (if (and left (<= left 0))
-                            (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
-                            (sleep (min 0.01d0 (or left 0.01d0))))))
+                      (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+                        (sleep (min 0.01d0 (or left 0.01d0)))))
                      (t (%local-error "connect to" name (%errno state) state))))))
              #+win32
              (let ((state (%start-local-connect sock name)))

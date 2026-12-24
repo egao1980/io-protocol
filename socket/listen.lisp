@@ -211,24 +211,21 @@ algorithm on the new connection."
             (return nil))
           (return (%wrap-accepted sock read-timeout write-timeout
                                   (and nodelay (null (socket-listener-path listener)))))))
-      (let* ((stop (%earliest end *io-deadline*))
-             (left (and stop (%ticks->seconds (- stop (%now))))))
-        (if (and left (<= left 0))
-            (setf end (%timed-out nil 'io-accept-timeout timeout end))
-            (let ((ready (%accept-wait listener left)))
-              (declare (ignorable ready))
-              #-sbcl
-              (when (and ready (not (slot-value listener 'closed)))
-                (let ((conn (handler-case (%portable-accept listener)
-                                  (error (e)
-                                    (if (slot-value listener 'closed)
-                                        (return nil)
-                                        (error 'io-socket-error
-                                               :cause e
-                                               :message (format nil "accept failed: ~a" e)))))))
-                  (when conn
-                    (return (wrap-socket conn :read-timeout read-timeout
-                                              :write-timeout write-timeout)))))))))))
+      (with-time-left (left end nil 'io-accept-timeout timeout)
+        (let ((ready (%accept-wait listener left)))
+          (declare (ignorable ready))
+          #-sbcl
+          (when (and ready (not (slot-value listener 'closed)))
+            (let ((conn (handler-case (%portable-accept listener)
+                          (error (e)
+                            (if (slot-value listener 'closed)
+                                (return nil)
+                                (error 'io-socket-error
+                                       :cause e
+                                       :message (format nil "accept failed: ~a" e)))))))
+              (when conn
+                (return (wrap-socket conn :read-timeout read-timeout
+                                          :write-timeout write-timeout))))))))))
 
 ;;; --- close --------------------------------------------------------------------------
 

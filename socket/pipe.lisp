@@ -394,10 +394,7 @@ IO-SOCKET-ERROR. Windows only; elsewhere IO-PROTOCOL:IO-UNIMPLEMENTED."
               ((/= err +error-pipe-busy+)
                (%pipe-error "connect to" path err))
               (t
-               (let* ((stop (%earliest end *io-deadline*))
-                      (left (and stop (%ticks->seconds (- stop (%now))))))
-                 (if (and left (<= left 0))
-                     (setf end (%timed-out nil 'io-connect-timeout connect-timeout end))
-                     (%wait-named-pipe path (if left
-                                                (max 1 (min 1000 (ceiling (* 1000 left))))
-                                                1000))))))))))
+               (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+                 (%wait-named-pipe path (if left
+                                            (max 1 (min 1000 (ceiling (* 1000 left))))
+                                            1000)))))))))

@@ -83,6 +83,17 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
         (and idle-end
              (max idle-end (+ (%now) (%seconds->ticks seconds))))))))
 
+(defmacro with-time-left ((left end stream class timeout) &body wait)
+  "One step of a bounded wait (io-protocol#64). LEFT: seconds to the earlier
+of END (a place: the idle end) and *IO-DEADLINE*, NIL for no limit. None left:
+signal CLASS through %TIMED-OUT, store the idle end its EXTEND-DEADLINE
+restart gives in END, → NIL. Else run WAIT."
+  `(let ((,left (%seconds-left ,end)))
+     (if (and ,left (<= ,left 0))
+         (progn (setf ,end (%timed-out ,stream ,class ,timeout ,end))
+           nil)
+         (progn ,@wait))))
+
 ;;; --- one non-blocking step, bounded by an absolute END ------------------------
 ;;; → a count (0 at EOF for reads), or :TIMEOUT once END has passed.
 
@@ -482,7 +493,7 @@ the wait at once with T (the next read sees end of file)."
     (or (< ipos iend)
         shut
         (let* ((end (%earliest (%idle-end timeout) *io-deadline*))
-               (left (and end (max 0d0 (%ticks->seconds (- end (%now)))))))
+               (left (let ((l (%seconds-left end))) (and l (max 0d0 l)))))
           (%check-open stream)
           #+(and sbcl win32)
           (when (slot-value stream 'pipe)
