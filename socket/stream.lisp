@@ -94,6 +94,19 @@ restart gives in END, → NIL. Else run WAIT."
            nil)
          (progn ,@wait))))
 
+(defmacro returning-when-closed ((closed value) &body body)
+  "Run BODY. An ERROR it signals while the form CLOSED is true (our own close or
+shutdown, from another thread, caused it) returns VALUE from here. Any other
+error goes on untouched: the handlers above see it at its own site, with its
+restarts (io-protocol#67)."
+  (let ((block (gensym "CLOSED")))
+    `(block ,block
+       (handler-bind ((error (lambda (e)
+                               (declare (ignore e))
+                               (when ,closed
+                                 (return-from ,block ,value)))))
+         ,@body))))
+
 ;;; --- one non-blocking step, bounded by an absolute END ------------------------
 ;;; → a count (0 at EOF for reads), or :TIMEOUT once END has passed.
 
@@ -162,24 +175,23 @@ watched instead)."
     #-ccl
     (when (and left (not (%wait-input sock left)))
       (return-from %read-some :timeout))
-    (handler-case
-        (let ((b (read-byte us nil nil)))
-          (if (null b)
-              0
-              (let ((i start))
-                (setf (aref buf i) b)
-                (incf i)
-                ;; LISTEN is true at EOF on some Lisps: stop at the first NIL.
-                (loop while (and (< i end) (listen us))
-                      do (let ((next (read-byte us nil nil)))
-                           (unless next (return))
-                           (setf (aref buf i) next)
-                           (incf i)))
-                (- i start))))
-      #+ccl
-      (ccl::input-timeout () :timeout)
-      (error (e)
-        (if (slot-value s 'shut) 0 (error e))))))
+    (returning-when-closed ((slot-value s 'shut) 0)
+                           (handler-case
+                               (let ((b (read-byte us nil nil)))
+                                 (if (null b)
+                                     0
+                                     (let ((i start))
+                                       (setf (aref buf i) b)
+                                       (incf i)
+                                       ;; LISTEN is true at EOF on some Lisps: stop at the first NIL.
+                                       (loop while (and (< i end) (listen us))
+                                             do (let ((next (read-byte us nil nil)))
+                                                  (unless next (return))
+                                                  (setf (aref buf i) next)
+                                                  (incf i)))
+                                       (- i start))))
+                             #+ccl
+                             (ccl::input-timeout () :timeout)))))
 
 #+ecl
 (defun %ecl-io-error (s n what)
@@ -502,20 +514,17 @@ the wait at once with T (the next read sees end of file)."
               (let ((n (%read-some stream (slot-value stream 'ibuf) 0 +buffer-size+ end)))
                 (cond ((eq n :timeout) (or shut nil))
                       (t (setf ipos 0 iend n) t)))))
-          (or (handler-case
-                  (progn
-                    #+sbcl
-                    (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
-                    #+ccl
-                    (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
-                      (or (listen us)
-                          (and (ccl::process-input-wait (ccl::stream-device us :input)
-                                                        (and left (round (* 1000 left))))
-                               t)))
-                    #-(or sbcl ccl)
-                    (%wait-input (deadline-stream-socket stream) left))
-                (error (e)
-                  (if shut t (error e))))
+          (or (returning-when-closed (shut t)
+                                     #+sbcl
+                                     (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
+                                     #+ccl
+                                     (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
+                                       (or (listen us)
+                                           (and (ccl::process-input-wait (ccl::stream-device us :input)
+                                                                         (and left (round (* 1000 left))))
+                                                t)))
+                                     #-(or sbcl ccl)
+                                     (%wait-input (deadline-stream-socket stream) left))
               shut)))))
 
 (defun deadline-stream-shutdown (stream)
@@ -591,19 +600,23 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
   (usocket:socket-shutdown usock :io))
 
 (defun %usocket-close (usock &optional abort)
-  "Close USOCK (a stream or server usocket). ABORT: drop unsent output."
+  "Close USOCK (a stream or server usocket). ABORT: drop unsent output, and a
+socket or stream error from the close is not signalled."
   (declare (ignorable abort))
   #+abcl
   (let ((ch (usocket:socket usock)))
     (when (%java-channel-p ch)
       (java:jcall "close" ch)
       (return-from %usocket-close nil)))
-  #-sbcl
-  (when (and abort (typep usock 'usocket:stream-usocket))
-    (ignore-errors (close (usocket:socket-stream usock) :abort t)))
-  (handler-case (usocket:socket-close usock)
-    (error (e)
-      (unless abort (error e)))))
+  (if abort
+      (handler-case
+          (progn
+            #-sbcl
+            (when (typep usock 'usocket:stream-usocket)
+              (close (usocket:socket-stream usock) :abort t))
+            (usocket:socket-close usock))
+        ((or usocket:socket-error stream-error) () nil))
+      (usocket:socket-close usock)))
 
 (defun wrap-socket (socket &key read-timeout write-timeout)
   "Wrap the connected usocket:stream-usocket SOCKET in a DEADLINE-STREAM. The

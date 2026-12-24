@@ -400,10 +400,10 @@ EXTEND-DEADLINE restart)."
         (if (eq direction :input)
             (unless (slot-value s 'closed)
               (handler-case
-                  (%wait-input (udp-socket-socket s) slice)
+                  (returning-when-closed ((slot-value s 'closed) nil)
+                                         (%wait-input (udp-socket-socket s) slice))
                 (error (e)
-                  (unless (slot-value s 'closed)
-                    (%udp-fail "UDP wait failed" e)))))
+                  (%udp-fail "UDP wait failed" e))))
             (sleep slice)))))
   idle-end)
 
@@ -502,14 +502,17 @@ thread while this one waits). The read timeout and *IO-DEADLINE* bound the wait
                    (return (values count host port size))))))
         #-ecl
         (let ((us (udp-socket-socket socket)))
-          (when (handler-case (%wait-input us 0)
-                  (error () nil))
-            (multiple-value-bind (buf size host port)
-                (handler-case (usocket:socket-receive us rbuf (length rbuf))
+          (when (handler-case
+                    (returning-when-closed ((slot-value socket 'closed) nil)
+                                           (%wait-input us 0))
                   (error (e)
-                    (if (slot-value socket 'closed)
-                        (return nil)
-                        (%udp-fail "UDP receive failed" e))))
+                    (%udp-fail "UDP wait failed" e)))
+            (multiple-value-bind (buf size host port)
+                (handler-case
+                    (returning-when-closed ((slot-value socket 'closed) nil)
+                                           (usocket:socket-receive us rbuf (length rbuf)))
+                  (error (e)
+                    (%udp-fail "UDP receive failed" e)))
               (declare (ignore buf))
               (when (slot-value socket 'closed)
                 (return nil))

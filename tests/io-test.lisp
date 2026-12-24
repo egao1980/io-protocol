@@ -26,6 +26,19 @@
         (ok (char= #\Z (read-char in))))
       (ok (= 99 (read-object in))))))
 
+(defclass %column-probe (trivial-gray-streams:fundamental-character-output-stream) ())
+
+(defmethod trivial-gray-streams:stream-write-char ((s %column-probe) char) char)
+
+(defmethod trivial-gray-streams:stream-line-column ((s %column-probe)) 7)
+
+(deftest line-column-of-the-stream-below
+  ;; io-protocol#67: no IGNORE-ERRORS; a non-Gray stream below gives NIL
+  (ok (null (trivial-gray-streams:stream-line-column
+             (make-object-output-stream (make-string-output-stream)))))
+  (ok (eql 7 (trivial-gray-streams:stream-line-column
+              (make-object-output-stream (make-instance '%column-probe))))))
+
 (defclass %byte-vector-output-stream
     (trivial-gray-streams:fundamental-binary-output-stream)
   ((buffer :initform (make-array 0 :element-type '(unsigned-byte 8)

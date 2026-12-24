@@ -216,13 +216,13 @@ algorithm on the new connection."
           (declare (ignorable ready))
           #-sbcl
           (when (and ready (not (slot-value listener 'closed)))
-            (let ((conn (handler-case (%portable-accept listener)
+            (let ((conn (handler-case
+                            (returning-when-closed ((slot-value listener 'closed) nil)
+                                                   (%portable-accept listener))
                           (error (e)
-                            (if (slot-value listener 'closed)
-                                (return nil)
-                                (error 'io-socket-error
-                                       :cause e
-                                       :message (format nil "accept failed: ~a" e)))))))
+                            (error 'io-socket-error
+                                   :cause e
+                                   :message (format nil "accept failed: ~a" e))))))
               (when conn
                 (return (wrap-socket conn :read-timeout read-timeout
                                           :write-timeout write-timeout))))))))))
@@ -284,7 +284,7 @@ Connections already accepted stay open. Idempotent. → T."
                (%wake (slot-value listener 'wake)))
              (%await-waiters listener 1))
         #+sbcl (usocket:socket-close (socket-listener-socket listener))
-        #-sbcl (ignore-errors (%usocket-close (socket-listener-socket listener)))
+        #-sbcl (%usocket-close (socket-listener-socket listener) t)
         #+(and sbcl (not win32))
         (when poke (sb-bsd-sockets:socket-close poke))
         #+sbcl

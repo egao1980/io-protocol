@@ -50,7 +50,10 @@ underlying stream. The Gray method takes the wrapper first."
   (trivial-gray-streams:stream-force-output force-output))
 
 (defmethod trivial-gray-streams:stream-line-column ((s character-object-output-stream))
-  (ignore-errors (trivial-gray-streams:stream-line-column (underlying-stream s))))
+  ;; a column is known only from a Gray stream below; else NIL (unknown)
+  (let ((u (underlying-stream s)))
+    (and (typep u 'trivial-gray-streams:fundamental-character-output-stream)
+         (trivial-gray-streams:stream-line-column u))))
 
 (defmethod close ((s object-input-stream) &key abort)
   (close (underlying-stream s) :abort abort))
