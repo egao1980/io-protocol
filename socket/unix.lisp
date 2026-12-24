@@ -356,7 +356,7 @@ Windows: AF_UNIX (Windows 10 1803 and later)."
   (multiple-value-bind (name abstract) (%local-name path abstract)
     (%check-local-name-length name abstract)
     (let* ((sock (%local-connect name abstract connect-timeout))
-           (usock (usocket::make-stream-socket
+           (usock (usocket:make-stream-socket
                    :socket sock
                    :stream (sb-bsd-sockets:socket-make-stream
                             sock :input t :output t :buffering :full
@@ -410,7 +410,7 @@ abstract namespace; no file, so no MODE and nothing to remove."
                (sb-bsd-sockets:socket-error (e)
                  (%local-error "listen on" name (%errno e) e)))
              (prog1 (make-instance 'unix-listener
-                                   :socket (usocket::make-stream-server-socket
+                                   :socket (usocket:make-stream-server-socket
                                             sock :element-type '(unsigned-byte 8))
                                    :fd (sb-bsd-sockets:socket-file-descriptor sock)
                                    :wake (%make-wake)

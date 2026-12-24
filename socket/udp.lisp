@@ -182,7 +182,7 @@ an octet vector of 4 or 16."
              (sb-bsd-sockets:socket-bind sock local-address local-port)
              (when remote-address
                (sb-bsd-sockets:socket-connect sock remote-address remote-port))
-             (prog1 (usocket::make-datagram-socket sock :connected-p (and remote-address t))
+             (prog1 (usocket:make-datagram-socket sock :connected-p (and remote-address t))
                (setf ok t)))
         (unless ok
           (ignore-errors (sb-bsd-sockets:socket-close sock))))))
@@ -204,7 +204,7 @@ an octet vector of 4 or 16."
                                           :local-address local :format :binary
                                           :reuse-address (and reuse t)
                                           (and remote (list :remote-address remote)))))
-      (usocket::make-datagram-socket sock :connected-p (and remote t))))
+      (usocket:make-datagram-socket sock :connected-p (and remote t))))
 
   #+abcl
   (defun %abcl-udp (local-address local-port remote-address remote-port reuse)
@@ -230,7 +230,7 @@ an octet vector of 4 or 16."
                (java:jcall "bind" ch (sockaddr local-address local-port))
                (when remote-address
                  (java:jcall "connect" ch (sockaddr remote-address remote-port)))
-               (prog1 (usocket::make-datagram-socket (java:jcall "socket" ch)
+               (prog1 (usocket:make-datagram-socket (java:jcall "socket" ch)
                                                      :connected-p (and remote-address t))
                  (setf ok t)))
           (unless ok

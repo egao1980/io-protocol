@@ -116,7 +116,7 @@ SO_REUSEADDR there lets another socket take a bound port."
                  (sb-bsd-sockets:socket-listen sock backlog)
                  (setf (sb-bsd-sockets:non-blocking-mode sock) t)
                  (prog1 (make-instance 'socket-listener
-                                       :socket (usocket::make-stream-server-socket
+                                       :socket (usocket:make-stream-server-socket
                                                 sock :element-type '(unsigned-byte 8))
                                        :fd (sb-bsd-sockets:socket-file-descriptor sock)
                                        :wake (%make-wake))
@@ -180,7 +180,7 @@ interrupted, or the peer gave up before we took it)."
          (progn
            (when nodelay
              (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
-           (prog1 (wrap-socket (usocket::make-stream-socket
+           (prog1 (wrap-socket (usocket:make-stream-socket
                                 :socket sock
                                 :stream (sb-bsd-sockets:socket-make-stream
                                          sock :input t :output t :buffering :full
