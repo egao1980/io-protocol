@@ -266,13 +266,14 @@ Cross-checked against Python `socket.AF_UNIX` and `multiprocessing.connection` (
 | CCL | the usocket stream | `ccl:stream-input-timeout` / `stream-output-timeout` set to the remaining time per call |
 | ABCL *(0.9.0)* | the socket's java.nio channel, non-blocking (`SocketChannel.read` / `write`) | a java.nio `Selector`, in slices of at most 0.2 s |
 | ECL | the descriptor: non-blocking `recv` / `send` (`c-inline`) | `poll(2)` in 0.2 s slices |
+| Miser *(0.12.1)* | the usocket stream | reads: `usocket:wait-for-input`; writes: `SO_SNDTIMEO` set to the remaining time per call (`miser-socket:socket-option :send-timeout`) |
 | others | the usocket stream | reads: `usocket:wait-for-input`; **writes are unbounded** |
 | UDP outside SBCL *(0.9.0)* | a usocket datagram socket (ECL *(0.9.1)*: non-blocking `recvfrom` through `c-inline`; CCL and ABCL *(0.10.0)*: opened by io-socket in the address's own family) | `usocket:wait-for-input` in slices of at most 0.1 s (`udp-close` is seen within one) |
 
 ### Limits
 
-- On Lisps other than SBCL, CCL, ECL and ABCL, writes and `close`'s flush are not bounded, and `with-io-deadline` bounds only deadline-stream reads.
-- On CCL a write that times out may have sent part of the data; the count is unknown.
+- On Lisps other than SBCL, CCL, ECL, ABCL and Miser, writes and `close`'s flush are not bounded, and `with-io-deadline` bounds only deadline-stream reads.
+- On CCL and Miser a write that times out may have sent part of the data; the count is unknown. On Miser `SO_SNDTIMEO` bounds each `send(2)`, so a peer that drains slowly can stretch one write past the remaining time.
 - `with-io-deadline` bounds foreign waits (cl+ssl, mutexes) on SBCL only. Inside a deadline-stream wait an outer `sb-sys:with-deadline` set by someone else is not consulted; only the stream's windows and `*io-deadline*` are.
 - `wrap-socket` does not see octets already buffered in the usocket's own stream.
 - A handler for `extend-deadline` bound inside `with-io-deadline` does not see the `:wait` `io-timeout` (SBCL waits bounded through `sb-sys:with-deadline`); bind it outside.

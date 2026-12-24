@@ -230,13 +230,20 @@ shut down), or :TIMEOUT."
       (return-from %write-some :timeout))
     #+ccl
     (setf (ccl:stream-output-timeout us) left)
+    ;; Miser: SO_SNDTIMEO bounds each send(2) of the stream's flush; 0 = none.
+    #+miser
+    (setf (miser-socket:socket-option (usocket:socket (deadline-stream-socket s))
+                                      :send-timeout)
+          (if left (max left 0.001) 0))
     ;; Elsewhere a write is not bounded (README, Limits).
     (handler-case
         (progn (write-sequence buf us :start start :end end)
           (force-output us)
           (- end start))
       #+ccl
-      (ccl::output-timeout () :timeout))))
+      (ccl::output-timeout () :timeout)
+      #+miser
+      (miser-socket:socket-timeout-error () :timeout))))
 
 ;;; --- loops with idle windows and restarts -------------------------------------
 
