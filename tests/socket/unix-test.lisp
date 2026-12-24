@@ -196,6 +196,8 @@
     (with-unix-test-listener (l (format nil "~c~a" (code-char 0) name))
       (unix-round-trip l name :abstract t))))
 
+;; ABCL loads no OpenSSL: io-socket/tls is not in its test system.
+#-abcl
 (deftest unix-tls-over-unix-socket
   (let ((path (unix-temp-path)))
     (with-unix-test-listener (l path)
