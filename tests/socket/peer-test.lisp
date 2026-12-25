@@ -18,6 +18,18 @@
 (defun peer-text (stream)
   (ip-protocol:ip-string (ip-protocol:ip-from-octets (deadline-stream-peer-host stream))))
 
+(defun client-local-port (stream)
+  "STREAM's local port. On ABCL a connected deadline-stream holds a
+SocketChannel, which usocket's GET-LOCAL-PORT does not take (#94)."
+  (let ((us (deadline-stream-socket stream)))
+    #+abcl
+    (let ((impl (usocket:socket us)))
+      (if (java:jinstance-of-p impl "java.nio.channels.SocketChannel")
+          (java:jcall "getLocalPort" (java:jcall "socket" impl))
+          (usocket:get-local-port us)))
+    #-abcl
+    (usocket:get-local-port us)))
+
 (deftest peer-of-accepted-and-connected-ipv4
   (call-with-peer-pair
    "127.0.0.1"
@@ -25,7 +37,7 @@
      (ok (equalp #(127 0 0 1) (deadline-stream-peer-host s))
          (format nil "accepted peer host ~s" (deadline-stream-peer-host s)))
      (ok (typep (deadline-stream-peer-port s) '(integer 1 65535)))
-     (ok (eql (usocket:get-local-port (deadline-stream-socket c))
+     (ok (eql (client-local-port c)
               (deadline-stream-peer-port s))
          "accepted peer port = the client's local port")
      (ok (equalp #(127 0 0 1) (deadline-stream-peer-host c)))
