@@ -86,6 +86,13 @@ sites drop these and let anything else (a programming error) through."
     #+ccl ccl:socket-error
     #+abcl java:java-exception))
 
+(defun %log-peer (s)
+  "S's peer for a log line (io-protocol#96): \"host:port\", or NIL when S is not
+a DEADLINE-STREAM or has no IP peer."
+  (when (typep s 'deadline-stream)
+    (let ((host (slot-value s 'peer-host)))
+      (and host (format nil "~a:~a" (%address-text host) (slot-value s 'peer-port))))))
+
 ;;; --- timeouts ----------------------------------------------------------------
 
 (declaim (inline %idle-end))
@@ -107,6 +114,8 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
                                         (max idle-end (+ (%now) (%seconds->ticks seconds)))))
       (let* ((seconds (if by-deadline *io-deadline-seconds* idle-seconds))
              (timeout (make-condition class :stream stream :seconds seconds)))
+        (stack-log:debug "io-socket timeout" :condition class :seconds seconds
+                                             :deadline (and by-deadline t) :peer (%log-peer stream))
         (when (boundp '*tls-timeout*) (setf *tls-timeout* timeout))
         (error timeout)))))
 
@@ -634,7 +643,14 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
            (unless (or abort flushed)
              (%flush s 'io-close-timeout)
              (setf flushed t))
-        (setf (slot-value s 'closed) t)
+        (progn
+          (setf (slot-value s 'closed) t)
+          (let ((dropped (- (slot-value s 'opos) (slot-value s 'ostart))))
+            (cond (flushed (stack-log:debug "io-socket closed" :peer (%log-peer s)))
+                  ((plusp dropped)
+                   (stack-log:warn "io-socket close reset the connection" :peer (%log-peer s)
+                                                                          :dropped dropped))
+                  (t (stack-log:debug "io-socket closed" :peer (%log-peer s) :reset t)))))
         (deadline-stream-shutdown s)
         (%await-waiters s 1)
         #+(and sbcl win32)
@@ -722,7 +738,8 @@ connect / accept)."
          #+(or sbcl ecl) sb-bsd-sockets:socket-error
          #+ccl ccl:socket-error
          #+abcl java:java-exception)
-        ()
+        (e)
+      (stack-log:debug "io-socket peer lookup failed" :error (princ-to-string e))
       (values nil nil))))
 
 (defun wrap-socket (socket &key read-timeout write-timeout)

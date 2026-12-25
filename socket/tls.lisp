@@ -544,13 +544,17 @@ OPTIONS over RAW's transport: (DEADLINE-STREAM-FD RAW) where it has one, else
 RAW itself with :UNWRAP-STREAM-P NIL inside WITH-TLS-IO. HANDSHAKE-TIMEOUT and
 *IO-DEADLINE* bound it. → the TLS-STREAM (WRAP-TLS). A failure other than an
 IO-ERROR signals TLS-HANDSHAKE-ERROR; any failure closes RAW."
-  (let ((ok nil))
+  (let ((ok nil)
+        (start (%now)))
     (unwind-protect
          (flet ((handshake ()
                   (handler-bind ((error
                                    (lambda (e)
                                      ;; io-socket's own (timeouts) pass as they are
                                      (unless (typep e 'io-error)
+                                       (stack-log:debug "io-socket tls handshake failed"
+                                                        :peer (%log-peer raw)
+                                                        :error (princ-to-string e))
                                        (error 'tls-handshake-error
                                               :stream raw :cause e
                                               :message "TLS handshake failed")))))
@@ -563,7 +567,10 @@ IO-ERROR signals TLS-HANDSHAKE-ERROR; any failure closes RAW."
                                 (with-io-deadline (handshake-timeout) (handshake))
                                 (handshake))
                             raw :strict-eof strict-eof)
-             (setf ok t)))
+             (setf ok t)
+             (stack-log:debug "io-socket tls handshake" :peer (%log-peer raw)
+                                                        :seconds (%ticks->seconds (- (%now) start))
+                                                        :server (eq constructor #'cl+ssl:make-ssl-server-stream))))
       (unless ok
         (close raw :abort t)))))
 

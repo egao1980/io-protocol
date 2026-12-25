@@ -163,11 +163,15 @@ interrupted, or the peer gave up before we took it)."
   (handler-case (values (sb-bsd-sockets:socket-accept (usocket:socket (socket-listener-socket l))))
     (sb-bsd-sockets:socket-error (e)
       (let ((errno (%socket-errno e)))
-        (if (or (slot-value l 'closed) (%accept-retry-errno-p errno))
-            nil
-            (error 'io-socket-error
-                   :code errno :cause e
-                   :message (format nil "accept failed: ~a" e)))))))
+        (cond ((slot-value l 'closed) nil)
+              ((%accept-retry-errno-p errno)
+               ;; would-block is every idle poll: only the peer-side failures
+               (unless #-win32 (%retry-errno-p errno) #+win32 (%retry-wsa-p errno)
+                 (stack-log:debug "io-socket accept retry" :errno (%errno-name errno)))
+               nil)
+              (t (error 'io-socket-error
+                        :code errno :cause e
+                        :message (format nil "accept failed: ~a" e))))))))
 
 #+sbcl
 (defun %wrap-accepted (sock read-timeout write-timeout nodelay)
@@ -237,7 +241,11 @@ algorithm on the new connection."
   (check-type timeout (or null (real 0)))
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
-  (%accept listener timeout read-timeout write-timeout nodelay))
+  (let ((stream (%accept listener timeout read-timeout write-timeout nodelay)))
+    (when stream
+      (stack-log:debug "io-socket accepted" :peer (%log-peer stream)
+                                            :path (socket-listener-path listener)))
+    stream))
 
 ;;; --- close --------------------------------------------------------------------------
 
