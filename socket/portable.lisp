@@ -369,15 +369,39 @@ a connection to accept. → true when it has."
   (defun %abcl-unix-family ()
     (java:jfield "java.net.StandardProtocolFamily" "UNIX"))
 
-  (defun %portable-local-connect (name)
-    "→ a connected usocket:stream-usocket over the Unix-domain socket NAME.
-A local connect does not wait (a full backlog fails at once)."
-    (handler-case
+  (defun %portable-local-again-p (e)
+    "True when E is the EAGAIN of a non-blocking AF_UNIX connect: the
+listener's backlog is full (Linux; io-protocol#89). Retried."
+    (declare (ignorable e))
+    #+ccl
+    (and (typep e 'ccl:socket-creation-error)
+         (eql (ccl:socket-creation-error-code e) #+linux 11 #-linux 35))
+    #+abcl
+    (and (typep e 'java:java-exception)
+         (let ((message (java:jcall "getMessage" (java:java-exception-cause e))))
+           (and message (search "temporarily unavailable" message) t)))
+    #-(or ccl abcl) nil)
+  (defun %portable-local-try (name end connect-timeout)
+    "One connect to the Unix-domain socket NAME. → a usocket:stream-usocket,
+or :AGAIN when the listener's backlog is full. ABCL: non-blocking, a connect in
+progress waits up to END and *IO-DEADLINE* (IO-CONNECT-TIMEOUT)."
+    (declare (ignorable end connect-timeout))
+    (block try
+      ;; HANDLER-BIND: an IO-CONNECT-TIMEOUT passes with its EXTEND-DEADLINE
+      ;; restart; other errors end this try
+      (handler-bind ((error (lambda (e)
+                              (unless (typep e 'io-protocol:io-error)
+                                (return-from try
+                                  (if (%portable-local-again-p e)
+                                      :again
+                                      (%portable-local-error "connect to" name e)))))))
         #+ccl
+        ;; CCL connects non-blocking: a full backlog fails at once with EAGAIN
         (let ((s (ccl:make-socket :address-family :file :type :stream :connect :active
                                   :remote-filename name :format :binary)))
           (usocket:make-stream-socket :socket s :stream s))
         #+ecl
+        ;; ECL is postponed: a blocking connect, a full Linux backlog waits
         (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream))
               (ok nil))
           (unwind-protect
@@ -391,16 +415,29 @@ A local connect does not wait (a full backlog fails at once)."
               (ok nil))
           (unwind-protect
                (progn
-                 (java:jcall "connect" ch (%abcl-unix-address name))
                  (java:jcall "configureBlocking" ch java:+false+)
+                 (unless (java:jcall "connect" ch (%abcl-unix-address name))
+                   (loop until (java:jcall "finishConnect" ch)
+                         do (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+                              (%abcl-select ch 8 (min (or left +channel-slice+)
+                                                      +channel-slice+)))))
                  (prog1 (make-instance 'usocket:stream-usocket :socket ch :stream nil)
                    (setf ok t)))
-            (unless ok (ignore-errors (java:jcall "close" ch)))))
+            (unless ok (java:jcall "close" ch))))
         #-(or ccl ecl abcl)
         (error 'io-protocol:io-unimplemented
-               :message "io-socket Unix-domain sockets: not on this Lisp")
-      (io-protocol:io-error (e) (error e))
-      (error (e) (%portable-local-error "connect to" name e))))
+               :message "io-socket Unix-domain sockets: not on this Lisp"))))
+  (defun %portable-local-connect (name connect-timeout)
+    "→ a connected usocket:stream-usocket over the Unix-domain socket NAME.
+A full backlog is retried until CONNECT-TIMEOUT or *IO-DEADLINE*:
+IO-CONNECT-TIMEOUT with EXTEND-DEADLINE, as SBCL's %LOCAL-CONNECT."
+    (let ((end (%idle-end connect-timeout)))
+      (loop
+        (let ((r (%portable-local-try name end connect-timeout)))
+          (unless (eq r :again)
+            (return r))
+          (with-time-left (left end nil 'io-connect-timeout connect-timeout)
+            (sleep (min 0.01d0 (or left 0.01d0))))))))
 
   (defun %portable-live-p (name)
     "True when a listener answers at NAME."

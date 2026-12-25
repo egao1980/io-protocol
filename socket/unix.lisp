@@ -345,7 +345,7 @@ Windows: AF_UNIX (Windows 10 1803 and later)."
       (error 'io-protocol:io-unimplemented
              :message "io-socket abstract Unix-domain names need SBCL"))
     (%check-portable-name-length name)
-    (wrap-socket (%portable-local-connect name)
+    (wrap-socket (%portable-local-connect name connect-timeout)
                  :read-timeout read-timeout :write-timeout write-timeout))
   #+sbcl
   (multiple-value-bind (name abstract) (%local-name path abstract)

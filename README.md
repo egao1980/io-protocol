@@ -242,7 +242,7 @@ At most one reader thread and one writer thread at a time. The handshake itself 
 
 | API | |
 |-----|--|
-| `unix-connect path &key connect-timeout read-timeout write-timeout abstract` | → `deadline-stream` over AF_UNIX. A missing path or no listener: `io-socket-error`. |
+| `unix-connect path &key connect-timeout read-timeout write-timeout abstract` | → `deadline-stream` over AF_UNIX. A missing path or no listener: `io-socket-error`. A full backlog (Linux) is retried until `connect-timeout` or `*io-deadline*`: `io-connect-timeout` *(0.16.0 on CCL and ABCL; ECL still waits)*. |
 | `unix-listen path &key backlog mode (unlink-stale t) abstract` | → `socket-listener`; `socket-accept`, `tls-accept`, `close-listener` work as for TCP. A stale socket file (nobody answers) is replaced; a live listener or a file that is not a socket is never touched. The liveness check connects once, so a live listener sees one connection that closes at once. MODE: permission bits, set before `listen()`. `close-listener` removes the file it made. |
 | `with-unix-listener (var path &rest keys) &body` | `unix-listen`, then `close-listener`. |
 | `socket-listener-path` | The path, abstract name or pipe name; NIL for TCP. `socket-listener-port` / `-host` are NIL on those listeners. |
