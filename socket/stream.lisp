@@ -49,6 +49,9 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
                  :accessor deadline-stream-read-timeout)
    (write-timeout :initarg :write-timeout :initform nil
                   :accessor deadline-stream-write-timeout)
+   ;; peer address taken at creation (WRAP-SOCKET): 4 / 16 octets + port, or NIL
+   (peer-host :initarg :peer-host :initform nil)
+   (peer-port :initarg :peer-port :initform nil)
    (ibuf :initform (make-array +buffer-size+ :element-type '(unsigned-byte 8)))
    (obuf :initform (make-array +buffer-size+ :element-type '(unsigned-byte 8)))
    ;; unsent output is obuf[ostart, opos)
@@ -530,6 +533,24 @@ IO-SOCKET-ERROR on a closed stream or when the kernel call fails.
     (ignore-errors (%pull-available stream))
     (values (deadline-stream-buffered-input stream) nil)))
 
+(defun deadline-stream-peer-host (stream)
+  "The peer's address when STREAM was made (SOCKET-CONNECT: the server;
+SOCKET-ACCEPT: the client): a fresh octet vector, 4 for IPv4, 16 for IPv6,
+network order, as the kernel reported it (an IPv4 client of a dual-stack
+\"::\" listener is 16 octets, ::ffff:a.b.c.d). NIL for a stream with no IP
+peer (Unix-domain socket, named pipe) or when the lookup failed. Still
+answers after CLOSE. Text: (ip-protocol:ip-string (ip-protocol:ip-from-octets
+host)). For a TLS-STREAM ask its TLS-STREAM-RAW."
+  (check-type stream deadline-stream)
+  (let ((host (slot-value stream 'peer-host)))
+    (and host (copy-seq host))))
+
+(defun deadline-stream-peer-port (stream)
+  "The peer's port when STREAM was made, an integer. NIL exactly when
+DEADLINE-STREAM-PEER-HOST is NIL. Still answers after CLOSE."
+  (check-type stream deadline-stream)
+  (slot-value stream 'peer-port))
+
 (defun wait-readable (stream &key timeout)
   "Wait until STREAM has an octet (or EOF) to read, at most TIMEOUT seconds and
 never past *IO-DEADLINE*. → T when readable, NIL when the time ran out. Never
@@ -653,10 +674,44 @@ socket or stream error from the close is not signalled."
         ((or usocket:socket-error stream-error) () nil))
       (usocket:socket-close usock)))
 
+(defun %ip-peer (host port)
+  "HOST and PORT as usocket reported them → (values octets port), or (values
+NIL NIL) unless they are an IP address (4 / 16 octets, or a CCL integer) and a
+port."
+  (if (and (typep port '(integer 0 65535))
+           (or (typep host '(integer 0 #xFFFFFFFF))
+               (and (vectorp host) (not (stringp host))
+                    (member (length host) '(4 16))
+                    (every (lambda (o) (typep o '(unsigned-byte 8))) host))))
+      (values (%octets-host host) port)
+      (values nil nil)))
+
+(defun %peer-name (usock)
+  "USOCK's peer → (values octets port), or (values NIL NIL) for a socket with
+no IP peer or a failed lookup (a peer that already left must not fail
+connect / accept)."
+  (handler-case
+      (let ((impl (usocket:socket usock)))
+        (declare (ignorable impl))
+        (cond #+abcl ((%java-channel-p impl) (%abcl-channel-peer impl))
+              #+(and (or sbcl ecl) (not win32))
+              ((typep impl 'sb-bsd-sockets:local-socket) (values nil nil))
+              #+ccl
+              ((not (member (ccl:socket-address-family impl) '(:internet :internet6)))
+               (values nil nil))
+              (t (multiple-value-call #'%ip-peer (usocket:get-peer-name usock)))))
+    ((or usocket:socket-error usocket:ns-error
+         #+(or sbcl ecl) sb-bsd-sockets:socket-error
+         #+ccl ccl:socket-error
+         #+abcl java:java-exception)
+        ()
+      (values nil nil))))
+
 (defun wrap-socket (socket &key read-timeout write-timeout)
   "Wrap the connected usocket:stream-usocket SOCKET in a DEADLINE-STREAM. The
 socket is made non-blocking; do no more I/O on its own stream (octets already
-buffered there are not seen)."
+buffered there are not seen). The peer address is read here, once
+(DEADLINE-STREAM-PEER-HOST)."
   (check-type socket usocket:stream-usocket)
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
@@ -665,14 +720,20 @@ buffered there are not seen)."
          (fd (sb-bsd-sockets:socket-file-descriptor impl)))
     (setf (sb-bsd-sockets:non-blocking-mode impl) t)
     (%prepare-fd fd)
-    (make-instance 'deadline-stream :socket socket :fd fd
-                                    :wake (%make-wake)
-                                    :read-timeout read-timeout
-                                    :write-timeout write-timeout))
+    (multiple-value-bind (peer-host peer-port) (%peer-name socket)
+      (make-instance 'deadline-stream :socket socket :fd fd
+                                      :wake (%make-wake)
+                                      :read-timeout read-timeout
+                                      :write-timeout write-timeout
+                                      :peer-host peer-host
+                                      :peer-port peer-port)))
   #+ecl
   (setf (sb-bsd-sockets:non-blocking-mode (usocket:socket socket)) t)
   #-sbcl
-  (make-instance 'deadline-stream :socket #+abcl (%abcl-channel-usocket socket)
-                                          #-abcl socket
-                                  :read-timeout read-timeout
-                                  :write-timeout write-timeout))
+  (let ((socket #+abcl (%abcl-channel-usocket socket) #-abcl socket))
+    (multiple-value-bind (peer-host peer-port) (%peer-name socket)
+      (make-instance 'deadline-stream :socket socket
+                                      :read-timeout read-timeout
+                                      :write-timeout write-timeout
+                                      :peer-host peer-host
+                                      :peer-port peer-port))))

@@ -87,6 +87,8 @@
    #:udp-join-group
    #:udp-leave-group
    #:udp-set-multicast
-   #:tls-close-notify))
+   #:tls-close-notify
+   #:deadline-stream-peer-host
+   #:deadline-stream-peer-port))
 
 (in-package #:io-socket)
