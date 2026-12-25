@@ -192,6 +192,24 @@ length, 4 or 16."
     (dolist (task tasks)
       (ok (equal '(:returned nil) (join-within task 3))))))
 
+(deftest waiter-count-is-atomic
+  ;; io-protocol#88: CLOSE / CLOSE-LISTENER trust this count; plain INCF lost
+  ;; updates outside SBCL. 8 threads × 5000 waits on one listener end at 0.
+  (with-test-listener (l "127.0.0.1")
+    (let* ((inside 0)
+           (tasks (loop for i below 8
+                        collect (spawn (format nil "waiter ~d" i)
+                                       (lambda ()
+                                         (dotimes (k 5000 t)
+                                           (io-socket::%counting-wait (l)
+                                             (when (io-socket::%waiting-p l)
+                                               (incf inside)))))))))
+      (dolist (task tasks)
+        (ok (eq t (join-within task 30))))
+      (ok (plusp inside) "counted while inside")
+      (ok (eql 0 (atomic-protocol:atomic-integer-value (slot-value l 'io-socket::waiters))))
+      (ng (io-socket::%waiting-p l)))))
+
 (deftest close-listener-wakes-a-waiting-accept-ipv6
   (if (not (ipv6-loopback-p))
       (skip "no IPv6 loopback on this host")

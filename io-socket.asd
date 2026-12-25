@@ -4,6 +4,7 @@
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "io-protocol" "0.3.0") (:version "ip-protocol" "0.2.1")
+               (:version "atomic-protocol" "0.2.0")
                (:version "usocket" "0.9.0.4") "trivial-gray-streams" "babel")
   :serial t
   :pathname "socket"

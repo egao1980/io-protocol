@@ -35,7 +35,7 @@
    (rbuf :initform (make-array +udp-buffer-size+ :element-type '(unsigned-byte 8))
          :type octets)
    ;; (count) of threads inside a wait on FD, as in DEADLINE-STREAM
-   (waiters :initform (list 0))
+   (waiters :initform (atomic-protocol:make-atomic-integer))
    ;; ABCL: ((group interface) . MembershipKey) for UDP-LEAVE-GROUP
    (memberships :initform nil)
    (closed :initform nil))
@@ -551,7 +551,7 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     #+sbcl
     (let ((sock (udp-socket-socket socket)))
       (unwind-protect
-           (when (plusp (car (slot-value socket 'waiters)))
+           (when (%waiting-p socket)
              (handler-case (sb-bsd-sockets:socket-shutdown sock :direction :io)
                (sb-bsd-sockets:socket-error () nil))
              (unless (slot-value socket 'connected)

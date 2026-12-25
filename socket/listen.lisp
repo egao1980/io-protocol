@@ -32,7 +32,7 @@ abstract namespace. NIL for TCP.")
    ;; Windows: loopback UDP socket every accept wait also watches (%MAKE-WAKE)
    (wake :initarg :wake :initform nil)
    ;; (count) of threads inside a wait on FD, as in DEADLINE-STREAM
-   (waiters :initform (list 0))
+   (waiters :initform (atomic-protocol:make-atomic-integer))
    (closed :initform nil))
   (:documentation "A listening TCP socket. Made by SOCKET-LISTEN; SOCKET-ACCEPT
 takes connections from it; CLOSE-LISTENER closes it from any thread."))
@@ -291,7 +291,7 @@ returns. → the connecting socket (close it after the waiters left), or NIL.")
              (progn
                (handler-case (sb-bsd-sockets:socket-shutdown impl :direction :io)
                  (sb-bsd-sockets:socket-error () nil))
-               (when (plusp (car (slot-value listener 'waiters)))
+               (when (%waiting-p listener)
                  (setf poke (%poke listener))))
              #+win32
              (%wake (slot-value listener 'wake)))
