@@ -63,10 +63,6 @@
 (defun %v6-socket-p (s)
   (eq (slot-value s 'family) :ipv6))
 
-;; The largest UDP payload: IPv4 65507, IPv6 65527 (no jumbograms). A larger
-;; send fails with EMSGSIZE; other Lisps check it here, so the code is the same.
-(defconstant +emsgsize+ #+linux 90 #+win32 10040 #-(or linux win32) 40)
-
 (defun %check-datagram-size (s n)
   (let ((max (if (%v6-socket-p s) 65527 65507)))
     (when (> n max)
@@ -76,10 +72,6 @@
                               n max)))))
 
 #+sbcl
-(defun %udp-errno (e)
-  (sb-bsd-sockets::socket-error-errno e))
-
-#+sbcl
 (defun %udp-retry-errno-p (errno connected)
   "A send or receive failure that only means: nothing to do now. On Windows an
 unconnected socket also sees WSAECONNRESET after one of its datagrams drew an
@@ -87,10 +79,10 @@ ICMP port unreachable; it says nothing about later datagrams."
   #-win32
   (declare (ignore connected))
   #-win32
-  (or (= errno sb-unix:eagain) (= errno sb-unix:ewouldblock) (= errno sb-unix:eintr))
+  (%retry-errno-p errno)
   #+win32
   (or (zerop errno) (%retry-wsa-p errno)
-      (and (not connected) (= errno 10054))))
+      (and (not connected) (= errno +econnreset+))))
 
 ;;; recvfrom() through sb-alien: SB-BSD-SOCKETS:SOCKET-RECEIVE on Windows
 ;;; returned a datagram from a socket with nothing pending (no
@@ -342,7 +334,7 @@ signals IO-SOCKET-ERROR."
                                        :write-timeout write-timeout))
                     (sb-bsd-sockets:socket-error (e)
                       (error 'io-socket-error
-                             :code (%udp-errno e) :cause e
+                             :code (%socket-errno e) :cause e
                              :message (format nil "UDP bind to ~a:~a failed: ~a"
                                               (or host "*") port e))))))
            (when connect-host
@@ -376,7 +368,7 @@ peer's datagrams are received. → SOCKET."
         (setf (slot-value socket 'connected) t)
         socket)
     (sb-bsd-sockets:socket-error (e)
-      (error 'io-socket-error :code (%udp-errno e) :cause e
+      (error 'io-socket-error :code (%socket-errno e) :cause e
                               :message (format nil "UDP connect to ~a:~a failed: ~a"
                                                host port e)))))
 
@@ -430,7 +422,7 @@ NIL when the kernel's send buffer is full (wait, then try again)."
           (sb-bsd-sockets:socket-send (udp-socket-socket socket) data (length data)
                                       :nosignal t))
     (sb-bsd-sockets:socket-error (e)
-      (let ((errno (%udp-errno e)))
+      (let ((errno (%socket-errno e)))
         (if (%udp-retry-errno-p errno (slot-value socket 'connected))
             nil
             (error 'io-socket-error
@@ -671,12 +663,7 @@ IO-SOCKET-ERROR."
       (when (minusp rv)
         (error 'io-socket-error
                :code code
-               :message (format nil "~a failed: ~a" what
-                                #+(and sbcl (not win32)) (sb-int:strerror code)
-                                #+(and sbcl win32) (%wsa-error-name code)
-                                #+ccl (ccl::%strerror code)
-                                #+ecl (%ecl-strerror code)
-                                #-(or sbcl ccl ecl) code))))
+               :message (format nil "~a failed: ~a" what (%errno-text code)))))
     nil))
 
 (defun %u32-octets (n)

@@ -121,7 +121,7 @@ SO_REUSEADDR there lets another socket take a bound port."
                                        :wake (%make-wake))
                    (setf ok t)))
              (sb-bsd-sockets:socket-error (e)
-               (fail e (sb-bsd-sockets::socket-error-errno e))))
+               (fail e (%socket-errno e))))
         (unless ok
           (sb-bsd-sockets:socket-close sock))))
     #+ecl
@@ -148,23 +148,21 @@ SO_REUSEADDR there lets another socket take a bound port."
   "Accept failures that only mean: no connection to take now (would block,
 interrupted, or the peer gave up before we took it)."
   #-win32
-  (or (= errno sb-unix:eagain)
-      (= errno sb-unix:ewouldblock)
-      (= errno sb-unix:eintr)
-      (= errno #+linux 103 #-linux 53)  ; ECONNABORTED
-      #+linux (= errno 71))             ; EPROTO
+  (or (%retry-errno-p errno)
+      (= errno +econnaborted+)
+      #+linux (= errno +eproto+))
   #+win32
   (or (zerop errno)                     ; lost code (%WS-CALL)
       (%retry-wsa-p errno)
-      (= errno 10053)                   ; WSAECONNABORTED
-      (= errno 10054)))                 ; WSAECONNRESET
+      (= errno +econnaborted+)
+      (= errno +econnreset+)))                 ; WSAECONNRESET
 
 #+sbcl
 (defun %try-accept (l)
   "One non-blocking accept(). → an SB-BSD-SOCKETS socket, or NIL."
   (handler-case (values (sb-bsd-sockets:socket-accept (usocket:socket (socket-listener-socket l))))
     (sb-bsd-sockets:socket-error (e)
-      (let ((errno (sb-bsd-sockets::socket-error-errno e)))
+      (let ((errno (%socket-errno e)))
         (if (or (slot-value l 'closed) (%accept-retry-errno-p errno))
             nil
             (error 'io-socket-error
