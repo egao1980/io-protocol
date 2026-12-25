@@ -52,9 +52,13 @@
     ;; cl+ssl's socket BIO waits like this on the raw descriptor.
     (with-peer (port) #'silent-peer
       (with-stream (s port)
+        ;; Windows SBCL: HANDLE-LISTEN answers T when select() fails (socket_input_available
+        ;; → 0), so the wait can return early on a silent peer (io-protocol#80, ~1.5 % on
+        ;; a busy machine). cl+ssl then reads, gets WANT_READ and waits again: do the
+        ;; same, so only the deadline ends the wait.
         (let* ((fd (deadline-stream-fd s))
                (r (outcomes n (lambda ()
-                                (sb-sys:wait-until-fd-usable fd :input nil nil)))))
+                                (loop (sb-sys:wait-until-fd-usable fd :input nil nil))))))
           (ok (equal r (list (cons :io-timeout n)))
               (format nil "wait-until-fd-usable: ~s" r)))))))
 
