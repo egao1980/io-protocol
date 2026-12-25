@@ -375,7 +375,7 @@ listener's backlog is full (Linux; io-protocol#89). Retried."
     (declare (ignorable e))
     #+ccl
     (and (typep e 'ccl:socket-creation-error)
-         (eql (ccl:socket-creation-error-code e) #+linux 11 #-linux 35))
+         (eql (ccl:socket-creation-error-code e) +eagain+))
     #+abcl
     (and (typep e 'java:java-exception)
          (let ((message (java:jcall "getMessage" (java:java-exception-cause e))))
@@ -440,12 +440,14 @@ IO-CONNECT-TIMEOUT with EXTEND-DEADLINE, as SBCL's %LOCAL-CONNECT."
             (sleep (min 0.01d0 (or left 0.01d0))))))))
 
   (defun %portable-live-p (name)
-    "True when a listener answers at NAME."
+    "True when a listener answers at NAME (a full backlog counts: one is there)."
     (handler-case
-        (let ((u (%portable-local-connect name)))
-          (ignore-errors (%usocket-close u t))
+        (let ((u (%portable-local-try name nil nil)))
+          (unless (eq u :again)
+            (handler-case (%usocket-close u t)
+              (%socket-cleanup-error () nil)))
           t)
-      (error () nil)))
+      (io-socket-error () nil)))
 
   (defun %portable-bind-listen (name backlog mode)
     "bind() + listen() on NAME, MODE applied as soon as the file exists (between
