@@ -24,26 +24,25 @@
 
 (defsystem "io-socket/tls"
   :description "TLS over a deadline-stream: cl+ssl's Lisp BIO with io-socket timeouts, and a shared reader/writer TLS stream"
-  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.20") "bordeaux-threads")
+  :depends-on ("io-socket" (:version "cl-stack-ssl" "3.5.9.28") "bordeaux-threads")
   :pathname "socket"
   :components ((:file "bio") (:file "tls")))
 
 (defsystem "io-socket/tests"
-  ;; ABCL cannot load OpenSSL 3 yet (cl-stack-ssl#65).
-  :depends-on ("io-socket" (:feature (:not :abcl) "io-socket/tls") (:version "rove" "0.15.1")
+  :depends-on ("io-socket" "io-socket/tls" (:version "rove" "0.15.1")
                (:version "rove-fixtures" "0.1.2") "bordeaux-threads")
   :pathname "tests/socket"
   :serial t
   :components ((:file "package")
                (:file "helpers")
                (:file "socket-test")
-               (:file "tls-test" :if-feature (:not :abcl))
-               (:file "tls-stress-test" :if-feature (:not :abcl))
+               (:file "tls-test")
+               (:file "tls-stress-test")
                (:file "connect-stress-test")
                (:file "deadline-test")
                (:file "listen-test")
-               (:file "tls-eof-test" :if-feature (:not :abcl))
-               (:file "tls-client-test" :if-feature (:not :abcl))
+               (:file "tls-eof-test")
+               (:file "tls-client-test")
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")

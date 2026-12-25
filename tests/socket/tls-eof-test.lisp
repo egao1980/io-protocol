@@ -10,6 +10,18 @@
          (progn ,@body)
          (skip ready))))
 
+(defun shutdown-output (raw)
+  "Half close RAW (SHUT_WR). On ABCL a connected deadline-stream holds a
+SocketChannel, which usocket's SOCKET-SHUTDOWN does not take."
+  (let ((us (deadline-stream-socket raw)))
+    #+abcl
+    (let ((impl (usocket:socket us)))
+      (if (java:jinstance-of-p impl "java.nio.channels.SocketChannel")
+          (java:jcall "shutdownOutput" impl)
+          (usocket:socket-shutdown us :output)))
+    #-abcl
+    (usocket:socket-shutdown us :output)))
+
 (defun tls-client-sends (port octets release &key (clean nil))
   "In a thread: connect to PORT over TLS, send OCTETS, then end the
 connection: with close_notify when CLEAN, else a TCP FIN with no close_notify
@@ -27,7 +39,7 @@ once RELEASE (a semaphore) is signalled."
              (if clean
                  ;; close_notify alone; CLOSE would also free the socket
                  (tls-close-notify tls)
-                 (usocket:socket-shutdown (deadline-stream-socket raw) :output))
+                 (shutdown-output raw))
              (bt2:wait-on-semaphore release :timeout 10)
              (close tls :abort t)
              t))))

@@ -22,8 +22,7 @@ jobs:
       uv: "true"
 
   # CCL, ECL, ABCL (io-protocol#34): the whole io-socket test-op, UDP and Unix
-  # sockets included. TLS runs on CCL and ECL (io-protocol#72; ABCL loads no
-  # OpenSSL); named pipes are SBCL only and skip there.
+  # sockets included. TLS runs on all three (io-protocol#72, #95); named pipes are SBCL only and skip there.
   test-impl:
     strategy:
       fail-fast: false
