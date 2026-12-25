@@ -99,9 +99,11 @@ path can cut a connection this way; only close_notify proves the peer ended it.
 Restart CONTINUE: read end of file, now and from then on."))
 
 (define-condition tls-handshake-error (tls-error) ()
-  (:documentation "TLS-ACCEPT's handshake failed (a client that does not speak
-TLS, trusts another CA, offers no common cipher, ...). The connection is
-closed; the listener stays open. CAUSE: the cl+ssl condition."))
+  (:documentation "A TLS handshake failed: TLS-ACCEPT's (a client that does not
+speak TLS, trusts another CA, offers no common cipher, ...) or WRAP-TLS-CLIENT's
+and TLS-CONNECT's (a server that does not speak TLS, a certificate that fails
+VERIFY, ...). The connection is closed; a listener stays open. CAUSE: the cl+ssl
+condition."))
 
 (defclass tls-stream (buffered-octet-stream)
   ((raw :initarg :raw :reader tls-stream-raw
@@ -536,6 +538,35 @@ ABORT (the flush would race that thread's writes)."
         (close raw :abort (not flushed)))))
   t)
 
+(defun %tls-handshake (raw constructor options handshake-timeout strict-eof)
+  "CONSTRUCTOR (CL+SSL:MAKE-SSL-SERVER-STREAM or MAKE-SSL-CLIENT-STREAM) with
+OPTIONS over RAW's transport: (DEADLINE-STREAM-FD RAW) where it has one, else
+RAW itself with :UNWRAP-STREAM-P NIL inside WITH-TLS-IO. HANDSHAKE-TIMEOUT and
+*IO-DEADLINE* bound it. → the TLS-STREAM (WRAP-TLS). A failure other than an
+IO-ERROR signals TLS-HANDSHAKE-ERROR; any failure closes RAW."
+  (let ((ok nil))
+    (unwind-protect
+         (flet ((handshake ()
+                  (handler-bind ((error
+                                   (lambda (e)
+                                     ;; io-socket's own (timeouts) pass as they are
+                                     (unless (typep e 'io-error)
+                                       (error 'tls-handshake-error
+                                              :stream raw :cause e
+                                              :message "TLS handshake failed")))))
+                    (let ((fd (deadline-stream-fd raw)))
+                      (if fd
+                          (apply constructor fd options)
+                          (with-tls-io
+                            (apply constructor raw :unwrap-stream-p nil options)))))))
+           (prog1 (wrap-tls (if handshake-timeout
+                                (with-io-deadline (handshake-timeout) (handshake))
+                                (handshake))
+                            raw :strict-eof strict-eof)
+             (setf ok t)))
+      (unless ok
+        (close raw :abort t)))))
+
 (defun tls-accept (listener &key certificate key password
                               (cipher-list cl+ssl:*default-cipher-list*)
                               timeout (handshake-timeout 10)
@@ -555,39 +586,81 @@ and signals TLS-HANDSHAKE-ERROR (an IO-SOCKET-ERROR, the cl+ssl condition as
 its cause); the listener stays open. STRICT-EOF: as WRAP-TLS."
   (check-type handshake-timeout (or null (real 0)))
   (let ((raw (socket-accept listener :timeout timeout :read-timeout read-timeout
-                                     :write-timeout write-timeout :nodelay nodelay))
-        (ok nil))
+                                     :write-timeout write-timeout :nodelay nodelay)))
     (when raw
-      (unwind-protect
-           (flet ((handshake ()
-                    (handler-bind ((error
-                                     (lambda (e)
-                                       ;; io-socket's own (timeouts) pass as they are
-                                       (unless (typep e 'io-error)
-                                         (error 'tls-handshake-error
-                                                :stream raw :cause e
-                                                :message "TLS handshake failed")))))
-                      (let ((fd (deadline-stream-fd raw)))
-                        (if fd
-                            (cl+ssl:make-ssl-server-stream fd
-                                                           :certificate certificate
-                                                           :key key
-                                                           :password password
-                                                           :cipher-list cipher-list)
-                            (with-tls-io
-                              (cl+ssl:make-ssl-server-stream raw
-                                                             :unwrap-stream-p nil
-                                                             :certificate certificate
-                                                             :key key
-                                                             :password password
-                                                             :cipher-list cipher-list)))))))
-             (prog1 (wrap-tls (if handshake-timeout
-                                  (with-io-deadline (handshake-timeout) (handshake))
-                                  (handshake))
-                              raw :strict-eof strict-eof)
-               (setf ok t)))
-        (unless ok
-          (close raw :abort t))))))
+      (%tls-handshake raw #'cl+ssl:make-ssl-server-stream
+                      (list :certificate certificate :key key :password password
+                            :cipher-list cipher-list)
+                      handshake-timeout strict-eof))))
+
+(defun %supplied-options (&rest triples)
+  "TRIPLES: keyword, value, supplied-p, ... → a plist of the supplied ones, in order."
+  (loop for (key value supplied-p) on triples by #'cdddr
+        when supplied-p collect key and collect value))
+
+(defun wrap-tls-client (raw &key (hostname nil hostname-p) (verify nil verify-p)
+                              (alpn-protocols nil alpn-protocols-p)
+                              (certificate nil certificate-p) (key nil key-p)
+                              (password nil password-p)
+                              (cipher-list nil cipher-list-p) (method nil method-p)
+                              (handshake-timeout 10) (strict-eof *tls-strict-eof*))
+  "Make the client side of a TLS handshake on RAW, a DEADLINE-STREAM already
+connected (SOCKET-CONNECT, UNIX-CONNECT, PIPE-CONNECT, or after plain text for
+STARTTLS). → a TLS-STREAM over RAW. HOSTNAME (SNI and the name VERIFY checks),
+VERIFY, ALPN-PROTOCOLS, CERTIFICATE, KEY, PASSWORD, CIPHER-LIST and METHOD go
+to cl+ssl's MAKE-SSL-CLIENT-STREAM; one not supplied is not passed, so cl+ssl's
+default applies (VERIFY :REQUIRED unless changed there). HANDSHAKE-TIMEOUT and
+the timeout cases: as TLS-ACCEPT. A failed handshake (not TLS, VERIFY refused
+the certificate, ...) signals TLS-HANDSHAKE-ERROR, the cl+ssl condition as its
+cause. Any failure after the argument checks closes RAW. STRICT-EOF: as
+WRAP-TLS."
+  (check-type raw deadline-stream)
+  (check-type handshake-timeout (or null (real 0)))
+  (%tls-handshake raw #'cl+ssl:make-ssl-client-stream
+                  (%supplied-options :hostname hostname hostname-p
+                                     :verify verify verify-p
+                                     :alpn-protocols alpn-protocols alpn-protocols-p
+                                     :certificate certificate certificate-p
+                                     :key key key-p
+                                     :password password password-p
+                                     :cipher-list cipher-list cipher-list-p
+                                     :method method method-p)
+                  handshake-timeout strict-eof))
+
+(defun tls-connect (host port &key connect-timeout read-timeout write-timeout (nodelay t)
+                                (hostname nil hostname-p) (verify nil verify-p)
+                                (alpn-protocols nil alpn-protocols-p)
+                                (certificate nil certificate-p) (key nil key-p)
+                                (password nil password-p)
+                                (cipher-list nil cipher-list-p) (method nil method-p)
+                                (handshake-timeout 10) (strict-eof *tls-strict-eof*))
+  "Connect to HOST:PORT over TCP (SOCKET-CONNECT with CONNECT-TIMEOUT,
+READ-TIMEOUT, WRITE-TIMEOUT, NODELAY) and make the client side of a TLS
+handshake on it (WRAP-TLS-CLIENT with the rest). → a TLS-STREAM. HOSTNAME
+defaults to HOST unless HOST is an IP address literal or an octet vector (SNI
+carries no address); pass :HOSTNAME NIL to send none. Any failure after the
+connect closes the connection."
+  (check-type handshake-timeout (or null (real 0)))
+  (let* ((hostname (cond (hostname-p hostname)
+                         ((and (stringp host) (not (%address-literal host))) host)))
+         (raw (socket-connect host port :connect-timeout connect-timeout
+                                        :read-timeout read-timeout
+                                        :write-timeout write-timeout :nodelay nodelay))
+         (ok nil))
+    (unwind-protect
+         (prog1 (apply #'wrap-tls-client raw
+                       :handshake-timeout handshake-timeout :strict-eof strict-eof
+                       (%supplied-options :hostname hostname (or hostname-p hostname)
+                                          :verify verify verify-p
+                                          :alpn-protocols alpn-protocols alpn-protocols-p
+                                          :certificate certificate certificate-p
+                                          :key key key-p
+                                          :password password password-p
+                                          :cipher-list cipher-list cipher-list-p
+                                          :method method method-p))
+           (setf ok t))
+      (unless ok
+        (close raw :abort t)))))
 
 (defun tls-stream-info (stream)
   "What STREAM's TLS connection negotiated, read under its lock (io-protocol#31).

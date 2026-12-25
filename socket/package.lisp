@@ -89,6 +89,8 @@
    #:udp-set-multicast
    #:tls-close-notify
    #:deadline-stream-peer-host
-   #:deadline-stream-peer-port))
+   #:deadline-stream-peer-port
+   #:wrap-tls-client
+   #:tls-connect))
 
 (in-package #:io-socket)

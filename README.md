@@ -40,7 +40,7 @@ Binary streams use the same printed text as UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.14.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.15.0`.
 
 Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
@@ -182,24 +182,17 @@ Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descri
 ```lisp
 (asdf:load-system "io-socket/tls")
 
-(let* ((raw (stack-io-socket:socket-connect host 443 :connect-timeout 5
-                                                     :read-timeout 30 :write-timeout 10))
-       (fd (stack-io-socket:deadline-stream-fd raw))
-       (tls (stack-io-socket:wrap-tls
-             (stack-io-socket:with-io-deadline (10)
-               (if fd
-                   ;; SBCL sockets: cl+ssl on the descriptor
-                   (cl+ssl:make-ssl-client-stream fd :hostname host)
-                   ;; no descriptor (other Lisps, named pipes): on RAW itself
-                   (stack-io-socket:with-tls-io
-                     (cl+ssl:make-ssl-client-stream raw :unwrap-stream-p nil
-                                                        :hostname host))))
-             raw)))
+(let ((tls (stack-io-socket:tls-connect host 443 :connect-timeout 5
+                                                 :read-timeout 30 :write-timeout 10
+                                                 :handshake-timeout 10)))
   ;; one reader thread and one writer thread may now use TLS concurrently;
-  ;; (stack-io-socket:deadline-stream-shutdown raw) from any thread makes the
-  ;; reader see end of file; (close tls) frees the SSL object and closes RAW.
+  ;; (stack-io-socket:deadline-stream-shutdown (stack-io-socket:tls-stream-raw tls))
+  ;; from any thread makes the reader see end of file; (close tls) frees the
+  ;; SSL object and closes the raw stream.
   ...)
 ```
+
+Client handshake *(0.15.0, io-protocol#78)*: `tls-connect` for TCP, `wrap-tls-client` for a raw stream you already have (`unix-connect`, `pipe-connect`, STARTTLS after plain text). Both pick the transport as `tls-accept` does, on every Lisp.
 
 **Two transports** *(0.13.0, io-protocol#72; before, `tls-stream` and `tls-accept` existed on SBCL only)*. `wrap-tls` picks by the raw stream:
 
@@ -211,6 +204,8 @@ Close the TLS stream, then the `deadline-stream` (cl+ssl does not close a descri
 | API (`io-socket/tls`) | |
 |-----|--|
 | `wrap-tls ssl-stream raw` | → `tls-stream`, a binary Gray stream. SSL-STREAM is a cl+ssl client or server stream just made over `(deadline-stream-fd raw)`, or, where RAW has no descriptor, over RAW itself (`:unwrap-stream-p nil`, inside `with-tls-io`); use only the `tls-stream` afterwards. |
+| `wrap-tls-client raw &key hostname verify alpn-protocols certificate key password cipher-list method (handshake-timeout 10) strict-eof` | *(0.15.0)* The client TLS handshake on RAW, a `deadline-stream`, → `tls-stream`. The cl+ssl options go to `make-ssl-client-stream`; one not given is not passed (cl+ssl's default, `:verify :required` included). HANDSHAKE-TIMEOUT and `*io-deadline*` bound it (`io-timeout`). A failed handshake signals `tls-handshake-error`. Any failure after the argument checks closes RAW. |
+| `tls-connect host port &key connect-timeout read-timeout write-timeout (nodelay t)` + the keys of `wrap-tls-client` | *(0.15.0)* `socket-connect`, then `wrap-tls-client`. HOSTNAME defaults to HOST unless HOST is an IP literal or an octet vector. A failure after the connect closes the socket. |
 | `tls-stream-raw` / `tls-stream-ssl-stream` | The `deadline-stream` and the wrapped cl+ssl stream. |
 | `close tls &key abort` | Flush (unless ABORT), one `close_notify` without waiting for the peer's (it waits, within the close timeout, for a full send buffer), free the `SSL*`, close RAW. A waiting reader reads end of file. |
 | `tls-close-notify tls` | *(0.13.0)* A TLS half close: flush, then `close_notify`, within the write timeout and `*io-deadline*`. The peer reads a clean end of file; TLS takes no more output (a write signals `tls-error`) and still reads what the peer sends. `close` frees it as before. A second call sends nothing. |
@@ -224,7 +219,7 @@ At most one reader thread and one writer thread at a time. The handshake itself 
 - `tls-error`: the root.
 - `tls-io-error`: `SSL_read` / `SSL_write` failed (a reset, a bad record). Also a `cl-stack-ssl:ssl-io-error` with its slots, so 0.6.0 handlers still match.
 - `tls-ragged-eof-error` (a `tls-io-error`): the peer closed the TCP connection without `close_notify`. Many clients close this way (Python's `ssl`, curl on abort, browsers). By default this reads as end of file, as Python's `ssl` (`suppress_ragged_eofs=True`) and `http-backend-async` do; `tls-stream-ragged-eof-p` tells it apart from a clean close. With `:strict-eof t` (or `*tls-strict-eof*` true) it signals, with restart `continue`: read end of file.
-- `tls-handshake-error`: `tls-accept`'s handshake failed (a client that does not speak TLS, trusts another CA, …). The connection is closed, the listener stays open. Timeouts stay `io-timeout`s.
+- `tls-handshake-error`: a handshake failed: `tls-accept`'s (a client that does not speak TLS, trusts another CA, …) or, *(0.15.0)*, `wrap-tls-client`'s / `tls-connect`'s (a server that does not speak TLS, a certificate `:verify` refuses, …). The connection is closed, a listener stays open. Timeouts stay `io-timeout`s.
 
 ```lisp
 (let ((tls (stack-io-socket:tls-accept l :certificate crt :key key :strict-eof t)))
