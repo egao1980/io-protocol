@@ -605,19 +605,47 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     value))
 
 ;; IPPROTO_IP / IPPROTO_IPV6 option names: Linux, then BSD/macOS and Windows.
-(defconstant +ipproto-ip+ 0)
-(defconstant +ipproto-ipv6+ 41)
-(defconstant +ip-multicast-if+ #+linux 32 #-linux 9)
-(defconstant +ip-multicast-ttl+ #+linux 33 #-linux 10)
-(defconstant +ip-multicast-loop+ #+linux 34 #-linux 11)
-(defconstant +ip-add-membership+ #+linux 35 #-linux 12)
-(defconstant +ip-drop-membership+ #+linux 36 #-linux 13)
-(defconstant +ipv6-multicast-if+ #+linux 17 #-linux 9)
-(defconstant +ipv6-multicast-hops+ #+linux 18 #-linux 10)
-(defconstant +ipv6-multicast-loop+ #+linux 19 #-linux 11)
-(defconstant +ipv6-join-group+ #+linux 20 #-linux 12)
-(defconstant +ipv6-leave-group+ #+linux 21 #-linux 13)
+(defmacro define-multicast-options (&rest rows)
+  "Each row (OPTION FAMILY &key level linux bsd name encoding java) is one
+setsockopt() option: its LEVEL, its number on Linux and on BSD / macOS /
+Windows, the C NAME (for messages), how its value is encoded
+(%MULTICAST-VALUE) and its java.net.StandardSocketOptions field (ABCL)."
+  `(defparameter *multicast-options*
+     ',(mapcar (lambda (row)
+                 (destructuring-bind (option family &key level linux bsd name encoding java) row
+                   #+linux (declare (ignore bsd))
+                   #-linux (declare (ignore linux))
+                   (list option family level #+linux linux #-linux bsd name encoding java)))
+               rows)
+     "(option family level number name encoding java) per row, this platform's numbers."))
 
+(define-multicast-options
+    (:interface :ipv4 :level 0 :linux 32 :bsd 9 :name "IP_MULTICAST_IF" :encoding :v4-address
+     :java "IP_MULTICAST_IF")
+    (:interface :ipv6 :level 41 :linux 17 :bsd 9 :name "IPV6_MULTICAST_IF" :encoding :u32
+     :java "IP_MULTICAST_IF")
+  (:ttl :ipv4 :level 0 :linux 33 :bsd 10 :name "IP_MULTICAST_TTL" :encoding :int-or-octet
+   :java "IP_MULTICAST_TTL")
+  (:ttl :ipv6 :level 41 :linux 18 :bsd 10 :name "IPV6_MULTICAST_HOPS" :encoding :u32
+   :java "IP_MULTICAST_TTL")
+  (:loop :ipv4 :level 0 :linux 34 :bsd 11 :name "IP_MULTICAST_LOOP" :encoding :int-or-octet
+   :java "IP_MULTICAST_LOOP")
+  (:loop :ipv6 :level 41 :linux 19 :bsd 11 :name "IPV6_MULTICAST_LOOP" :encoding :u32
+   :java "IP_MULTICAST_LOOP")
+  (:join :ipv4 :level 0 :linux 35 :bsd 12 :name "IP_ADD_MEMBERSHIP" :encoding :mreq)
+  (:join :ipv6 :level 41 :linux 20 :bsd 12 :name "IPV6_JOIN_GROUP" :encoding :mreq6)
+  (:leave :ipv4 :level 0 :linux 36 :bsd 13 :name "IP_DROP_MEMBERSHIP" :encoding :mreq)
+  (:leave :ipv6 :level 41 :linux 21 :bsd 13 :name "IPV6_LEAVE_GROUP" :encoding :mreq6))
+
+(defun %multicast-option (option s)
+  "The row of OPTION for S's family. → (values level number name encoding java)."
+  (let ((row (find-if (lambda (row)
+                        (and (eq (first row) option)
+                             (eq (second row) (if (%v6-socket-p s) :ipv6 :ipv4))))
+                      *multicast-options*)))
+    (unless row
+      (error "io-socket: no multicast option ~s" option))
+    (values-list (cddr row))))
 ;;; setsockopt() with an octet vector as the value: SBCL sb-alien, CCL
 ;;; EXTERNAL-CALL, ECL c-inline, all on the socket's descriptor
 ;;; (io-protocol#39). The option values below (ip_mreq, ipv6_mreq, int, and
@@ -681,48 +709,39 @@ IO-SOCKET-ERROR."
   (or (find 16 (%resolve group) :key #'length)
       (error 'io-socket-error :message (format nil "~a is not an IPv6 group" group))))
 
+(defun %multicast-value (encoding value)
+  "VALUE as the octets of an option of ENCODING: :U32 a C int, :V4-ADDRESS an
+IPv4 address, :INT-OR-OCTET an int (one octet on macOS), :MREQ / :MREQ6 the
+membership request of (group interface)."
+  (ecase encoding
+    (:u32 (%u32-octets value))
+    (:v4-address (%v4-literal value "interface"))
+    (:int-or-octet #+darwin (vector value) #-darwin (%u32-octets value))
+    (:mreq (destructuring-bind (group interface) value
+             (concatenate 'octets (%v4-literal group "group")
+                          (if interface (%v4-literal interface "interface") (vector 0 0 0 0)))))
+    (:mreq6 (destructuring-bind (group interface) value
+              (concatenate 'octets (%v6-group group) (%u32-octets (or interface 0)))))))
+
+(defun %multicast-settings (loop loop-p ttl interface)
+  "UDP-SET-MULTICAST's arguments as ((option value) ...), the given ones only."
+  (append (and interface (list (list :interface interface)))
+          (and ttl (list (list :ttl ttl)))
+          (and loop-p (list (list :loop (if loop 1 0))))))
+
 #-abcl
 (defun %membership (s group interface join)
   (%udp-check-open s)
-  (if (%v6-socket-p s)
-      (let ((g (%v6-group group)))
-        (check-type interface (or null (integer 0)))
-        (%setsockopt-octets s +ipproto-ipv6+
-                            (if join +ipv6-join-group+ +ipv6-leave-group+)
-                            (concatenate 'octets g (%u32-octets (or interface 0)))
-                            (if join "IPV6_JOIN_GROUP" "IPV6_LEAVE_GROUP")))
-      (%setsockopt-octets s +ipproto-ip+
-                          (if join +ip-add-membership+ +ip-drop-membership+)
-                          (concatenate 'octets (%v4-literal group "group")
-                                       (if interface
-                                           (%v4-literal interface "interface")
-                                           (vector 0 0 0 0)))
-                          (if join "IP_ADD_MEMBERSHIP" "IP_DROP_MEMBERSHIP"))))
+  (when (%v6-socket-p s)
+    (check-type interface (or null (integer 0))))
+  (multiple-value-bind (level number name encoding) (%multicast-option (if join :join :leave) s)
+    (%setsockopt-octets s level number (%multicast-value encoding (list group interface)) name)))
 
 #-abcl
 (defun %set-multicast (socket loop loop-p ttl interface)
-  (let ((v6 (%v6-socket-p socket)))
-    (when interface
-      (if v6
-          (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-if+
-                              (%u32-octets interface) "IPV6_MULTICAST_IF")
-          (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-if+
-                              (%v4-literal interface "interface") "IP_MULTICAST_IF")))
-    (when ttl
-      (if v6
-          (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-hops+
-                              (%u32-octets ttl) "IPV6_MULTICAST_HOPS")
-          (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-ttl+
-                              #+darwin (vector ttl) #-darwin (%u32-octets ttl)
-                              "IP_MULTICAST_TTL")))
-    (when loop-p
-      (let ((flag (if loop 1 0)))
-        (if v6
-            (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-loop+
-                                (%u32-octets flag) "IPV6_MULTICAST_LOOP")
-            (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-loop+
-                                #+darwin (vector flag) #-darwin (%u32-octets flag)
-                                "IP_MULTICAST_LOOP"))))))
+  (loop for (option value) in (%multicast-settings loop loop-p ttl interface)
+        do (multiple-value-bind (level number name encoding) (%multicast-option option socket)
+             (%setsockopt-octets socket level number (%multicast-value encoding value) name))))
 
 ;;; ABCL: the usocket datagram socket is a java.net.DatagramSocket made from a
 ;;; DatagramChannel. join(group, NetworkInterface) → a MembershipKey, kept in
@@ -798,18 +817,16 @@ java.net.NetworkInterface."
 
   (defun %set-multicast (socket loop loop-p ttl interface)
     (let ((ch (%abcl-dchannel socket)))
-      (when interface
-        (%with-java-errors ("IP_MULTICAST_IF")
-          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_IF")
-                      (%abcl-interface socket interface))))
-      (when ttl
-        (%with-java-errors ("IP_MULTICAST_TTL")
-          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_TTL")
-                      (java:jstatic "valueOf" "java.lang.Integer" ttl))))
-      (when loop-p
-        (%with-java-errors ("IP_MULTICAST_LOOP")
-          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_LOOP")
-                      (if loop java:+true+ java:+false+)))))))
+      (loop for (option value) in (%multicast-settings loop loop-p ttl interface)
+            do (multiple-value-bind (level number name encoding java)
+                   (%multicast-option option socket)
+                 (declare (ignore level number name encoding))
+                 (%with-java-errors (java)
+                                    (java:jcall "setOption" ch (%abcl-option java)
+                                                (ecase option
+                                                  (:interface (%abcl-interface socket value))
+                                                  (:ttl (java:jstatic "valueOf" "java.lang.Integer" value))
+                                                  (:loop (if (eql value 1) java:+true+ java:+false+))))))))))
 
 (defun udp-join-group (socket group &key interface)
   "Join multicast GROUP on SOCKET. IPv4: INTERFACE is the local address of the

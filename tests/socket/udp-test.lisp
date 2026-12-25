@@ -209,6 +209,25 @@
                             (ok (eql 1 r2) "group datagram arrived")))))
                 (ok (null (udp-leave-group r group :interface 1)) "leave"))))))))
 
+(deftest udp-multicast-option-table-covers-both-families
+  ;; io-protocol#86: every option has an IPv4 and an IPv6 row, a number on this
+  ;; platform, a name and an encoding; the outgoing ones a java.net name.
+  (let ((rows io-socket::*multicast-options*))
+    (dolist (option '(:interface :ttl :loop :join :leave))
+      (dolist (family '(:ipv4 :ipv6))
+        (let ((row (find-if (lambda (r) (and (eq (first r) option) (eq (second r) family))) rows)))
+          (ok row (format nil "~s ~s has a row" option family))
+          (when row
+            (destructuring-bind (o f level number name encoding java) row
+              (declare (ignore o f))
+              (ok (member level '(0 41)))
+              (ok (typep number '(integer 1 255)))
+              (ok (stringp name))
+              (ok (member encoding '(:u32 :v4-address :int-or-octet :mreq :mreq6)))
+              (ok (if (member option '(:join :leave)) (null java) (stringp java))
+                  (format nil "~s java ~s" option java)))))))
+    (ok (= 10 (length rows)))))
+
 (deftest udp-open-on-a-busy-port-is-a-socket-error
   (with-udp (a :host "127.0.0.1")
     (ok (signals (udp-open :host "127.0.0.1" :port (udp-socket-local-port a))
