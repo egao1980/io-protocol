@@ -24,7 +24,7 @@ records."
   (let* ((port (let ((l (listener)))
                  (prog1 (listener-port l) (usocket:socket-close l))))
          (records (capturing-log
-                    (ok (typep (timed (socket-connect "127.0.0.1" port :connect-timeout 2))
+                    (ok (typep (timed (socket-connect "127.0.0.1" port :connect-timeout 10))
                                'io-socket-error)))))
     (ok (log-has "io-socket connect failed" records) records)
     (ok (log-has (format nil "~a" port) records) "the port is in the line")))

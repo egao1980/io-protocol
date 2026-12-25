@@ -234,13 +234,15 @@
             'io-socket-error))))
 
 (deftest udp-reuse-address-lets-two-receivers-bind
-  ;; io-protocol#97: SO_REUSEADDR is set before bind on every Lisp. A group
-  ;; address: BSD shares a unicast port only with SO_REUSEPORT.
-  (with-udp (a :host "239.255.0.97" :reuse-address t)
-    (let ((b (handler-case (udp-open :host "239.255.0.97" :port (udp-socket-local-port a)
-                                     :reuse-address t)
-               (error (e) e))))
-      (ok (typep b 'udp-socket) (format nil "~a" b))
-      (when (typep b 'udp-socket)
-        (ok (= (udp-socket-local-port a) (udp-socket-local-port b)))
-        (udp-close b)))))
+  ;; io-protocol#97: SO_REUSEADDR is set before bind on every Lisp. BSD shares
+  ;; a unicast port only with SO_REUSEPORT, so a group address there; Windows
+  ;; binds no group address, so the wildcard.
+  (let ((host #+(or win32 windows) "0.0.0.0" #-(or win32 windows) "239.255.0.97"))
+    (with-udp (a :host host :reuse-address t)
+      (let ((b (handler-case (udp-open :host host :port (udp-socket-local-port a)
+                                       :reuse-address t)
+                 (error (e) e))))
+        (ok (typep b 'udp-socket) (format nil "~a" b))
+        (when (typep b 'udp-socket)
+          (ok (= (udp-socket-local-port a) (udp-socket-local-port b)))
+          (udp-close b))))))
