@@ -208,13 +208,18 @@ timeout."
                          (error last)
                          (error 'io-socket-error
                                 :message (format nil "~a has no address" host))))
-      (handler-case
+      (block try
+        ;; HANDLER-BIND: a usocket TIMEOUT-ERROR (a SOCKET-ERROR too) goes on to
+        ;; the caller as it is; any other socket error moves to the next address
+        (handler-bind ((usocket:socket-error
+                         (lambda (e)
+                           (unless (typep e 'usocket:timeout-error)
+                             (setf last e)
+                             (return-from try nil)))))
           (return (usocket:socket-connect (usocket:host-to-hostname address) port
                                           :element-type '(unsigned-byte 8)
                                           :timeout seconds
-                                          :nodelay nodelay))
-        (usocket:timeout-error (e) (error e))
-        (usocket:socket-error (e) (setf last e))))))
+                                          :nodelay nodelay)))))))
 
 (defun socket-connect (host port &key connect-timeout read-timeout write-timeout
                                       (nodelay t))

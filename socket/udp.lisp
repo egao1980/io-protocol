@@ -160,7 +160,7 @@ an octet vector of 4 or 16."
     (error 'io-socket-error :cause e :message (format nil "~a: ~a" what e)))
 
   #+ecl
-  (defun %ecl-udp (local-address local-port remote-address remote-port)
+  (defun %ecl-udp (local-address local-port remote-address remote-port reuse)
     ;; usocket 0.8.9 on ECL cannot open a datagram socket without a peer
     (unless (= 4 (length local-address))
       (error 'io-protocol:io-unimplemented :message "io-socket IPv6 UDP on ECL"))
@@ -168,13 +168,17 @@ an octet vector of 4 or 16."
           (ok nil))
       (unwind-protect
            (progn
+             ;; before bind, or it does not help this bind (io-protocol#97)
+             (when reuse
+               (setf (sb-bsd-sockets:sockopt-reuse-address sock) t))
              (sb-bsd-sockets:socket-bind sock local-address local-port)
              (when remote-address
                (sb-bsd-sockets:socket-connect sock remote-address remote-port))
              (prog1 (usocket:make-datagram-socket sock :connected-p (and remote-address t))
                (setf ok t)))
         (unless ok
-          (ignore-errors (sb-bsd-sockets:socket-close sock))))))
+          (handler-case (sb-bsd-sockets:socket-close sock)
+            (sb-bsd-sockets:socket-error () nil))))))
 
   #+ccl
   (defun %ccl-udp (local-address local-port remote-address remote-port reuse)
@@ -223,30 +227,36 @@ an octet vector of 4 or 16."
                                                      :connected-p (and remote-address t))
                  (setf ok t)))
           (unless ok
-            (ignore-errors (java:jcall "close" ch)))))))
+            (handler-case (java:jcall "close" ch)
+              (java:java-exception () nil)))))))
 
   (defun %usocket-udp (local-address local-port remote-address remote-port
                        &optional reuse)
     "A usocket datagram socket bound to LOCAL-ADDRESS:LOCAL-PORT, connected to
-REMOTE-ADDRESS:REMOTE-PORT when given. REUSE: SO_REUSEADDR before bind (CCL, ABCL)."
-    #-(or ccl abcl) (declare (ignore reuse))
-    (handler-case
-        #+ecl (%ecl-udp local-address local-port remote-address remote-port)
+REMOTE-ADDRESS:REMOTE-PORT when given. REUSE: SO_REUSEADDR before bind."
+    (block open
+      ;; HANDLER-BIND: IO-PROTOCOL conditions (io-unimplemented) pass as they are
+      (handler-bind ((error
+                       (lambda (e)
+                         (unless (typep e 'io-protocol:io-error)
+                           (return-from open
+                             (%udp-fail (format nil "UDP bind to ~a:~a~@[ / connect to ~a~]~@[:~a~] failed"
+                                                (%address-text local-address) local-port
+                                                (%address-text remote-address) remote-port)
+                                        e))))))
+        #+ecl (%ecl-udp local-address local-port remote-address remote-port reuse)
         #+ccl (%ccl-udp local-address local-port remote-address remote-port reuse)
         #+abcl (%abcl-udp local-address local-port remote-address remote-port reuse)
         #-(or ecl ccl abcl)
-        (usocket:socket-connect remote-address remote-port
-                                :protocol :datagram
-                                :element-type '(unsigned-byte 8)
-                                :local-host local-address
-                                :local-port local-port)
-      (io-protocol:io-unimplemented (e)
-        (error e))
-      (error (e)
-        (%udp-fail (format nil "UDP bind to ~a:~a~@[ / connect to ~a~]~@[:~a~] failed"
-                           (%address-text local-address) local-port
-                           (%address-text remote-address) remote-port)
-                   e)))))
+        (progn
+          ;; usocket binds inside SOCKET-CONNECT: no way to set it before
+          (when reuse
+            (%unsupported-udp "reuse-address"))
+          (usocket:socket-connect remote-address remote-port
+                                  :protocol :datagram
+                                  :element-type '(unsigned-byte 8)
+                                  :local-host local-address
+                                  :local-port local-port))))))
 
 (defun %wildcard (v6)
   (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
@@ -297,9 +307,6 @@ signals IO-SOCKET-ERROR."
                                  :local (cons address port)
                                  :read-timeout read-timeout
                                  :write-timeout write-timeout)))
-           ;; usocket binds in SOCKET-CONNECT: SO_REUSEADDR only after bind here
-           (when reuse-address
-             (ignore-errors (setf (usocket:socket-option us :reuse-address) t)))
            (when broadcast
              (setf (udp-broadcast s) t))
            (when remote
@@ -307,7 +314,8 @@ signals IO-SOCKET-ERROR."
            (setf ok t)
            s)
       (unless ok
-        (ignore-errors (usocket:socket-close us)))))
+        (handler-case (usocket:socket-close us)
+          (%socket-cleanup-error () nil)))))
   #+sbcl
   (let* ((address (%udp-bind-address host family
                                      (and connect-host (null host) (null family)
@@ -554,7 +562,8 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     (progn
       ;; waiters leave within one 0.1 s slice; then free the descriptor
       (%await-waiters socket 1)
-      (ignore-errors (usocket:socket-close (udp-socket-socket socket)))))
+      (handler-case (usocket:socket-close (udp-socket-socket socket))
+        (%socket-cleanup-error () nil))))
   t)
 
 (defmacro with-udp-socket ((var &rest keys) &body body)

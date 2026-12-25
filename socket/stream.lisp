@@ -78,6 +78,14 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
   (when (slot-value s 'closed)
     (error 'io-socket-error :stream s :message "stream is closed")))
 
+(deftype %socket-cleanup-error ()
+  "What closing or shutting down a socket that is already dead signals. Clean-up
+sites drop these and let anything else (a programming error) through."
+  '(or usocket:socket-error stream-error
+    #+(or sbcl ecl) sb-bsd-sockets:socket-error
+    #+ccl ccl:socket-error
+    #+abcl java:java-exception))
+
 ;;; --- timeouts ----------------------------------------------------------------
 
 (declaim (inline %idle-end))
@@ -530,7 +538,11 @@ IO-SOCKET-ERROR on a closed stream or when the kernel call fails.
   #-sbcl
   (progn
     ;; no kernel count here: pull what is readable now into the buffer
-    (ignore-errors (%pull-available stream))
+    (handler-case (%pull-available stream)
+      ;; a usocket stream (CCL) or a channel (ABCL) failed: as SBCL's kernel call
+      ((or usocket:socket-error stream-error #+abcl java:java-exception) (e)
+        (error 'io-socket-error :stream stream :cause e
+                                :message (format nil "receive failed: ~a" e))))
     (values (deadline-stream-buffered-input stream) nil)))
 
 (defun deadline-stream-peer-host (stream)
@@ -599,7 +611,9 @@ datagram here."
     (setf (slot-value stream 'shut) t)
     (if (slot-value stream 'pipe)
         #+(and sbcl win32) (%pipe-wake stream) #-(and sbcl win32) nil
-        (ignore-errors (%usocket-shutdown (deadline-stream-socket stream))))
+        (handler-case (%usocket-shutdown (deadline-stream-socket stream))
+          ;; the socket is already dead: nothing left to shut down
+          (%socket-cleanup-error () nil)))
     #+sbcl
     (%wake (slot-value stream 'wake)))
   nil)
@@ -650,8 +664,9 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
   #+abcl
   (let ((ch (usocket:socket usock)))
     (when (%java-channel-p ch)
-      (ignore-errors (java:jcall "shutdownInput" ch))
-      (ignore-errors (java:jcall "shutdownOutput" ch))
+      ;; each direction may already be shut, or the channel closed
+      (handler-case (java:jcall "shutdownInput" ch) (java:java-exception () nil))
+      (handler-case (java:jcall "shutdownOutput" ch) (java:java-exception () nil))
       (return-from %usocket-shutdown nil)))
   (usocket:socket-shutdown usock :io))
 
