@@ -55,7 +55,7 @@ cl+ssl's Lisp BIO (other Lisps, named pipes)."
                           (usocket:socket-stream conn)
                           :certificate (cert-path "server.crt")
                           :key (cert-path "server.key")))
-    (hold release)))
+    (hold release 120)))
 
 (defmacro with-silent-tls-peer ((tls &rest options) &body body)
   (let ((port (gensym "PORT")) (raw (gensym "RAW")) (ready (gensym "READY")))
@@ -81,8 +81,9 @@ cl+ssl's Lisp BIO (other Lisps, named pipes)."
       (ok (<= 0.9 seconds (+ 1 *slack*)) (format nil "~,3f s" seconds)))))
 
 (deftest tls-write-observes-idle-timeout
-  ;; Filling the kernel buffers can take several seconds on a busy runner.
-  ;; Only the idle window should time out here. The peer closes after 15 s.
+  ;; Filling the kernel buffers can take several seconds on a busy runner
+  ;; (about a minute on ABCL Linux). Only the idle window should time out
+  ;; here. The peer closes after 120 s.
   (with-silent-tls-peer (tls :write-timeout 0.5)
     (let* ((chunk (octets 65536))
            (result (timed

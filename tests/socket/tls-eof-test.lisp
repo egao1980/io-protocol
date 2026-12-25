@@ -181,7 +181,11 @@ once RELEASE (a semaphore) is signalled."
              (s (accept-test-tls l)))
         (unwind-protect
              (progn
-               (close s)
+               (progn
+                 ;; the client's data and close_notify first: a close before them races
+                 ;; its writes (a reset on a slow client, ABCL Linux)
+                 (ok (equal '(9 9) (read-all s)))
+                 (close s))
                (let ((r (timed (write-byte 1 s))))
                  (ok (typep r 'io-socket-error) (format nil "~a" r)))
                (let ((r (timed (write-sequence (octets 10) s))))
