@@ -31,7 +31,15 @@
                                :connected))))
                (ok (eq :connected r) (format nil "~a: ~a" name r)))))
       (usocket:socket-close l))
-    (ok (equal '("abcd" "abcdefghijklmnop") (reverse asked)))))
+    (ok (equal '("abcd" "abcdefghijklmnop")
+               ;; Outside SBCL, CCL and ECL io-socket hands usocket the resolved
+               ;; address as text; usocket may look that literal up again (Miser
+               ;; does). Only the names matter here (io-protocol#77).
+               (remove-if (lambda (name)
+                            (or (find #\: name)
+                                (every (lambda (c) (or (digit-char-p c) (char= c #\.))) name)))
+                          (reverse asked)))
+        (format nil "lookups: ~s" (reverse asked)))))
 
 (deftest bad-address-literals-are-socket-errors
   (with-resolver (#'unknown-host-resolver)

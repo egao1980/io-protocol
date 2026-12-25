@@ -11,9 +11,11 @@
           (incf *pipe-counter*)))
 
 (defmacro windows-only (&body body)
+  "Named pipes are SBCL-only on Windows; other Lisps there signal
+IO-UNIMPLEMENTED (PIPE-UNIMPLEMENTED-ELSEWHERE)."
   (declare (ignorable body))
-  #+win32 `(progn ,@body)
-  #-win32 '(skip "named pipes: Windows only"))
+  #+(and sbcl win32) `(progn ,@body)
+  #-(and sbcl win32) '(skip "named pipes: SBCL on Windows only"))
 
 (defmacro with-listener* ((var form) &body body)
   `(let ((,var ,form))
@@ -21,8 +23,8 @@
        (close-listener ,var))))
 
 (deftest pipe-unimplemented-elsewhere
-  #+win32 (skip "Windows has named pipes")
-  #-win32
+  #+(and sbcl win32) (skip "SBCL on Windows has named pipes")
+  #-(and sbcl win32)
   (progn
     (ok (signals (pipe-listen "x") 'io-protocol:io-unimplemented))
     (ok (signals (pipe-connect "x") 'io-protocol:io-unimplemented))))
