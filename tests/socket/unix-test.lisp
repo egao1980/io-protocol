@@ -18,12 +18,16 @@
 (defun path-exists-p (path)
   "True when something is at PATH (a socket file included)."
   #+(and sbcl (not win32)) (and (sb-unix:unix-lstat path) t)
+  #+(and sbcl win32) (io-socket::%win-path-exists-p path)
   #-(or sbcl win32) (and (or (probe-file path)
                              ;; a socket file: probe-file may not resolve it
                              (zerop (nth-value 2 (uiop:run-program (list "test" "-e" path)
                                                                    :ignore-error-status t))))
                          t)
-  #+win32 (io-socket::%win-path-exists-p path))
+  ;; Other Lisps on Windows (Miser): cmd's IF EXIST sees AF_UNIX reparse points.
+  #+(and win32 (not sbcl))
+  (zerop (nth-value 2 (uiop:run-program (format nil "if exist \"~a\" (exit 0) else (exit 1)" path)
+                                        :ignore-error-status t))))
 
 (defmacro with-unix-test-listener ((var path &rest keys) &body body)
   `(let ((,var (unix-listen ,path ,@keys)))

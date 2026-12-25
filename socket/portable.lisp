@@ -145,11 +145,7 @@ usocket:stream-usocket, or NIL when the time ran out."
                         :message (format nil "connect to ~a:~a failed: ~a"
                                          (%address-text address) port (%ecl-strerror err)))))
              (setf (sb-bsd-sockets:non-blocking-mode sock) nil)
-             (prog1 (usocket:make-stream-socket
-                     :socket sock
-                     :stream (sb-bsd-sockets:socket-make-stream
-                              sock :input t :output t :buffering :full
-                                   :element-type '(unsigned-byte 8)))
+             (prog1 (%stream-usocket sock)
                (setf ok t)))
         (unless ok
           (ignore-errors (sb-bsd-sockets:socket-close sock)))))))
@@ -376,11 +372,7 @@ A local connect does not wait (a full backlog fails at once)."
           (unwind-protect
                (progn
                  (sb-bsd-sockets:socket-connect sock name)
-                 (prog1 (usocket:make-stream-socket
-                         :socket sock
-                         :stream (sb-bsd-sockets:socket-make-stream
-                                  sock :input t :output t :buffering :full
-                                       :element-type '(unsigned-byte 8)))
+                 (prog1 (%stream-usocket sock)
                    (setf ok t)))
             (unless ok (ignore-errors (sb-bsd-sockets:socket-close sock)))))
         #+abcl

@@ -35,7 +35,7 @@
    (rbuf :initform (make-array +udp-buffer-size+ :element-type '(unsigned-byte 8))
          :type octets)
    ;; (count) of threads inside a wait on FD, as in DEADLINE-STREAM
-   (waiters :initform (list 0))
+   (waiters :initform (atomic-protocol:make-atomic-integer))
    ;; ABCL: ((group interface) . MembershipKey) for UDP-LEAVE-GROUP
    (memberships :initform nil)
    (closed :initform nil))
@@ -63,10 +63,6 @@
 (defun %v6-socket-p (s)
   (eq (slot-value s 'family) :ipv6))
 
-;; The largest UDP payload: IPv4 65507, IPv6 65527 (no jumbograms). A larger
-;; send fails with EMSGSIZE; other Lisps check it here, so the code is the same.
-(defconstant +emsgsize+ #+linux 90 #+win32 10040 #-(or linux win32) 40)
-
 (defun %check-datagram-size (s n)
   (let ((max (if (%v6-socket-p s) 65527 65507)))
     (when (> n max)
@@ -76,10 +72,6 @@
                               n max)))))
 
 #+sbcl
-(defun %udp-errno (e)
-  (sb-bsd-sockets::socket-error-errno e))
-
-#+sbcl
 (defun %udp-retry-errno-p (errno connected)
   "A send or receive failure that only means: nothing to do now. On Windows an
 unconnected socket also sees WSAECONNRESET after one of its datagrams drew an
@@ -87,10 +79,10 @@ ICMP port unreachable; it says nothing about later datagrams."
   #-win32
   (declare (ignore connected))
   #-win32
-  (or (= errno sb-unix:eagain) (= errno sb-unix:ewouldblock) (= errno sb-unix:eintr))
+  (%retry-errno-p errno)
   #+win32
   (or (zerop errno) (%retry-wsa-p errno)
-      (and (not connected) (= errno 10054))))
+      (and (not connected) (= errno +econnreset+))))
 
 ;;; recvfrom() through sb-alien: SB-BSD-SOCKETS:SOCKET-RECEIVE on Windows
 ;;; returned a datagram from a socket with nothing pending (no
@@ -166,9 +158,6 @@ an octet vector of 4 or 16."
 (progn
   (defun %udp-fail (what e)
     (error 'io-socket-error :cause e :message (format nil "~a: ~a" what e)))
-
-  (defun %wildcard (v6)
-    (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
 
   #+ecl
   (defun %ecl-udp (local-address local-port remote-address remote-port)
@@ -259,6 +248,20 @@ REMOTE-ADDRESS:REMOTE-PORT when given. REUSE: SO_REUSEADDR before bind (CCL, ABC
                            (%address-text remote-address) remote-port)
                    e)))))
 
+(defun %wildcard (v6)
+  (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
+
+(defun %udp-bind-address (host family connect-addresses)
+  "The local address UDP-OPEN binds: HOST's first address; else the wildcard of
+FAMILY, or with no FAMILY of CONNECT-ADDRESSES' first (IPv6 for 16 octets);
+else the IPv4 wildcard."
+  (cond (host (first (%resolve host)))
+        ((or (eq family :ipv6)
+             (and (null family) connect-addresses
+                  (= 16 (length (first connect-addresses)))))
+         (%wildcard t))
+        (t (%wildcard nil))))
+
 (defun udp-open (&key host (port 0) connect-host connect-port family
                       reuse-address broadcast read-timeout write-timeout)
   "Open a UDP socket bound to HOST:PORT. → a UDP-SOCKET. HOST defaults to the
@@ -274,20 +277,14 @@ signals IO-SOCKET-ERROR."
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
   #-sbcl
-  (let* ((address (cond (host (first (handler-case (%resolve host)
-                                       ((or usocket:socket-error usocket:ns-error) (e)
-                                         (%udp-fail (format nil "cannot resolve ~a" host) e)))))
-                        ((or (eq family :ipv6)
-                             (and (null family) connect-host
-                                  (= 16 (length (first (%resolve connect-host))))))
-                         (%wildcard t))
-                        (t (%wildcard nil))))
+  (let* ((connects (and connect-host (%resolve connect-host)))
+         (address (%udp-bind-address host family connects))
          (v6 (= 16 (length address)))
          (remote (and #+ecl
                       (or (not v6)    ; io-protocol#41
                           (error 'io-protocol:io-unimplemented :message "io-socket IPv6 UDP on ECL"))
                       connect-host
-                      (let ((r (find (if v6 16 4) (%resolve connect-host) :key #'length)))
+                      (let ((r (find (if v6 16 4) connects :key #'length)))
                         (or r (error 'io-socket-error
                                      :message (format nil "~a has no ~:[IPv4~;IPv6~] address"
                                                       connect-host v6))))))
@@ -312,17 +309,9 @@ signals IO-SOCKET-ERROR."
       (unless ok
         (ignore-errors (usocket:socket-close us)))))
   #+sbcl
-  (let* ((address (cond (host (first (handler-case (%resolve host)
-                                       ((or usocket:socket-error usocket:ns-error) (e)
-                                         (error 'io-socket-error
-                                                :cause e
-                                                :message (format nil "cannot resolve ~a: ~a"
-                                                                 host e))))))
-                        ((or (eq family :ipv6)
-                             (and (null family) connect-host
-                                  (= 16 (length (first (%resolve connect-host))))))
-                         (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
-                        (t (vector 0 0 0 0))))
+  (let* ((address (%udp-bind-address host family
+                                     (and connect-host (null host) (null family)
+                                          (%resolve connect-host))))
          (sock (make-instance (if (= 16 (length address))
                                   'sb-bsd-sockets:inet6-socket
                                   'sb-bsd-sockets:inet-socket)
@@ -345,7 +334,7 @@ signals IO-SOCKET-ERROR."
                                        :write-timeout write-timeout))
                     (sb-bsd-sockets:socket-error (e)
                       (error 'io-socket-error
-                             :code (%udp-errno e) :cause e
+                             :code (%socket-errno e) :cause e
                              :message (format nil "UDP bind to ~a:~a failed: ~a"
                                               (or host "*") port e))))))
            (when connect-host
@@ -379,7 +368,7 @@ peer's datagrams are received. → SOCKET."
         (setf (slot-value socket 'connected) t)
         socket)
     (sb-bsd-sockets:socket-error (e)
-      (error 'io-socket-error :code (%udp-errno e) :cause e
+      (error 'io-socket-error :code (%socket-errno e) :cause e
                               :message (format nil "UDP connect to ~a:~a failed: ~a"
                                                host port e)))))
 
@@ -433,7 +422,7 @@ NIL when the kernel's send buffer is full (wait, then try again)."
           (sb-bsd-sockets:socket-send (udp-socket-socket socket) data (length data)
                                       :nosignal t))
     (sb-bsd-sockets:socket-error (e)
-      (let ((errno (%udp-errno e)))
+      (let ((errno (%socket-errno e)))
         (if (%udp-retry-errno-p errno (slot-value socket 'connected))
             nil
             (error 'io-socket-error
@@ -554,7 +543,7 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     #+sbcl
     (let ((sock (udp-socket-socket socket)))
       (unwind-protect
-           (when (plusp (car (slot-value socket 'waiters)))
+           (when (%waiting-p socket)
              (handler-case (sb-bsd-sockets:socket-shutdown sock :direction :io)
                (sb-bsd-sockets:socket-error () nil))
              (unless (slot-value socket 'connected)
@@ -616,19 +605,47 @@ return NIL and sends signal IO-SOCKET-ERROR. Idempotent. → T."
     value))
 
 ;; IPPROTO_IP / IPPROTO_IPV6 option names: Linux, then BSD/macOS and Windows.
-(defconstant +ipproto-ip+ 0)
-(defconstant +ipproto-ipv6+ 41)
-(defconstant +ip-multicast-if+ #+linux 32 #-linux 9)
-(defconstant +ip-multicast-ttl+ #+linux 33 #-linux 10)
-(defconstant +ip-multicast-loop+ #+linux 34 #-linux 11)
-(defconstant +ip-add-membership+ #+linux 35 #-linux 12)
-(defconstant +ip-drop-membership+ #+linux 36 #-linux 13)
-(defconstant +ipv6-multicast-if+ #+linux 17 #-linux 9)
-(defconstant +ipv6-multicast-hops+ #+linux 18 #-linux 10)
-(defconstant +ipv6-multicast-loop+ #+linux 19 #-linux 11)
-(defconstant +ipv6-join-group+ #+linux 20 #-linux 12)
-(defconstant +ipv6-leave-group+ #+linux 21 #-linux 13)
+(defmacro define-multicast-options (&rest rows)
+  "Each row (OPTION FAMILY &key level linux bsd name encoding java) is one
+setsockopt() option: its LEVEL, its number on Linux and on BSD / macOS /
+Windows, the C NAME (for messages), how its value is encoded
+(%MULTICAST-VALUE) and its java.net.StandardSocketOptions field (ABCL)."
+  `(defparameter *multicast-options*
+     ',(mapcar (lambda (row)
+                 (destructuring-bind (option family &key level linux bsd name encoding java) row
+                   #+linux (declare (ignore bsd))
+                   #-linux (declare (ignore linux))
+                   (list option family level #+linux linux #-linux bsd name encoding java)))
+               rows)
+     "(option family level number name encoding java) per row, this platform's numbers."))
 
+(define-multicast-options
+    (:interface :ipv4 :level 0 :linux 32 :bsd 9 :name "IP_MULTICAST_IF" :encoding :v4-address
+     :java "IP_MULTICAST_IF")
+    (:interface :ipv6 :level 41 :linux 17 :bsd 9 :name "IPV6_MULTICAST_IF" :encoding :u32
+     :java "IP_MULTICAST_IF")
+  (:ttl :ipv4 :level 0 :linux 33 :bsd 10 :name "IP_MULTICAST_TTL" :encoding :int-or-octet
+   :java "IP_MULTICAST_TTL")
+  (:ttl :ipv6 :level 41 :linux 18 :bsd 10 :name "IPV6_MULTICAST_HOPS" :encoding :u32
+   :java "IP_MULTICAST_TTL")
+  (:loop :ipv4 :level 0 :linux 34 :bsd 11 :name "IP_MULTICAST_LOOP" :encoding :int-or-octet
+   :java "IP_MULTICAST_LOOP")
+  (:loop :ipv6 :level 41 :linux 19 :bsd 11 :name "IPV6_MULTICAST_LOOP" :encoding :u32
+   :java "IP_MULTICAST_LOOP")
+  (:join :ipv4 :level 0 :linux 35 :bsd 12 :name "IP_ADD_MEMBERSHIP" :encoding :mreq)
+  (:join :ipv6 :level 41 :linux 20 :bsd 12 :name "IPV6_JOIN_GROUP" :encoding :mreq6)
+  (:leave :ipv4 :level 0 :linux 36 :bsd 13 :name "IP_DROP_MEMBERSHIP" :encoding :mreq)
+  (:leave :ipv6 :level 41 :linux 21 :bsd 13 :name "IPV6_LEAVE_GROUP" :encoding :mreq6))
+
+(defun %multicast-option (option s)
+  "The row of OPTION for S's family. → (values level number name encoding java)."
+  (let ((row (find-if (lambda (row)
+                        (and (eq (first row) option)
+                             (eq (second row) (if (%v6-socket-p s) :ipv6 :ipv4))))
+                      *multicast-options*)))
+    (unless row
+      (error "io-socket: no multicast option ~s" option))
+    (values-list (cddr row))))
 ;;; setsockopt() with an octet vector as the value: SBCL sb-alien, CCL
 ;;; EXTERNAL-CALL, ECL c-inline, all on the socket's descriptor
 ;;; (io-protocol#39). The option values below (ip_mreq, ipv6_mreq, int, and
@@ -674,12 +691,7 @@ IO-SOCKET-ERROR."
       (when (minusp rv)
         (error 'io-socket-error
                :code code
-               :message (format nil "~a failed: ~a" what
-                                #+(and sbcl (not win32)) (sb-int:strerror code)
-                                #+(and sbcl win32) (%wsa-error-name code)
-                                #+ccl (ccl::%strerror code)
-                                #+ecl (%ecl-strerror code)
-                                #-(or sbcl ccl ecl) code))))
+               :message (format nil "~a failed: ~a" what (%errno-text code)))))
     nil))
 
 (defun %u32-octets (n)
@@ -697,48 +709,39 @@ IO-SOCKET-ERROR."
   (or (find 16 (%resolve group) :key #'length)
       (error 'io-socket-error :message (format nil "~a is not an IPv6 group" group))))
 
+(defun %multicast-value (encoding value)
+  "VALUE as the octets of an option of ENCODING: :U32 a C int, :V4-ADDRESS an
+IPv4 address, :INT-OR-OCTET an int (one octet on macOS), :MREQ / :MREQ6 the
+membership request of (group interface)."
+  (ecase encoding
+    (:u32 (%u32-octets value))
+    (:v4-address (%v4-literal value "interface"))
+    (:int-or-octet #+darwin (vector value) #-darwin (%u32-octets value))
+    (:mreq (destructuring-bind (group interface) value
+             (concatenate 'octets (%v4-literal group "group")
+                          (if interface (%v4-literal interface "interface") (vector 0 0 0 0)))))
+    (:mreq6 (destructuring-bind (group interface) value
+              (concatenate 'octets (%v6-group group) (%u32-octets (or interface 0)))))))
+
+(defun %multicast-settings (loop loop-p ttl interface)
+  "UDP-SET-MULTICAST's arguments as ((option value) ...), the given ones only."
+  (append (and interface (list (list :interface interface)))
+          (and ttl (list (list :ttl ttl)))
+          (and loop-p (list (list :loop (if loop 1 0))))))
+
 #-abcl
 (defun %membership (s group interface join)
   (%udp-check-open s)
-  (if (%v6-socket-p s)
-      (let ((g (%v6-group group)))
-        (check-type interface (or null (integer 0)))
-        (%setsockopt-octets s +ipproto-ipv6+
-                            (if join +ipv6-join-group+ +ipv6-leave-group+)
-                            (concatenate 'octets g (%u32-octets (or interface 0)))
-                            (if join "IPV6_JOIN_GROUP" "IPV6_LEAVE_GROUP")))
-      (%setsockopt-octets s +ipproto-ip+
-                          (if join +ip-add-membership+ +ip-drop-membership+)
-                          (concatenate 'octets (%v4-literal group "group")
-                                       (if interface
-                                           (%v4-literal interface "interface")
-                                           (vector 0 0 0 0)))
-                          (if join "IP_ADD_MEMBERSHIP" "IP_DROP_MEMBERSHIP"))))
+  (when (%v6-socket-p s)
+    (check-type interface (or null (integer 0))))
+  (multiple-value-bind (level number name encoding) (%multicast-option (if join :join :leave) s)
+    (%setsockopt-octets s level number (%multicast-value encoding (list group interface)) name)))
 
 #-abcl
 (defun %set-multicast (socket loop loop-p ttl interface)
-  (let ((v6 (%v6-socket-p socket)))
-    (when interface
-      (if v6
-          (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-if+
-                              (%u32-octets interface) "IPV6_MULTICAST_IF")
-          (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-if+
-                              (%v4-literal interface "interface") "IP_MULTICAST_IF")))
-    (when ttl
-      (if v6
-          (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-hops+
-                              (%u32-octets ttl) "IPV6_MULTICAST_HOPS")
-          (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-ttl+
-                              #+darwin (vector ttl) #-darwin (%u32-octets ttl)
-                              "IP_MULTICAST_TTL")))
-    (when loop-p
-      (let ((flag (if loop 1 0)))
-        (if v6
-            (%setsockopt-octets socket +ipproto-ipv6+ +ipv6-multicast-loop+
-                                (%u32-octets flag) "IPV6_MULTICAST_LOOP")
-            (%setsockopt-octets socket +ipproto-ip+ +ip-multicast-loop+
-                                #+darwin (vector flag) #-darwin (%u32-octets flag)
-                                "IP_MULTICAST_LOOP"))))))
+  (loop for (option value) in (%multicast-settings loop loop-p ttl interface)
+        do (multiple-value-bind (level number name encoding) (%multicast-option option socket)
+             (%setsockopt-octets socket level number (%multicast-value encoding value) name))))
 
 ;;; ABCL: the usocket datagram socket is a java.net.DatagramSocket made from a
 ;;; DatagramChannel. join(group, NetworkInterface) → a MembershipKey, kept in
@@ -814,18 +817,16 @@ java.net.NetworkInterface."
 
   (defun %set-multicast (socket loop loop-p ttl interface)
     (let ((ch (%abcl-dchannel socket)))
-      (when interface
-        (%with-java-errors ("IP_MULTICAST_IF")
-          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_IF")
-                      (%abcl-interface socket interface))))
-      (when ttl
-        (%with-java-errors ("IP_MULTICAST_TTL")
-          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_TTL")
-                      (java:jstatic "valueOf" "java.lang.Integer" ttl))))
-      (when loop-p
-        (%with-java-errors ("IP_MULTICAST_LOOP")
-          (java:jcall "setOption" ch (%abcl-option "IP_MULTICAST_LOOP")
-                      (if loop java:+true+ java:+false+)))))))
+      (loop for (option value) in (%multicast-settings loop loop-p ttl interface)
+            do (multiple-value-bind (level number name encoding java)
+                   (%multicast-option option socket)
+                 (declare (ignore level number name encoding))
+                 (%with-java-errors (java)
+                                    (java:jcall "setOption" ch (%abcl-option java)
+                                                (ecase option
+                                                  (:interface (%abcl-interface socket value))
+                                                  (:ttl (java:jstatic "valueOf" "java.lang.Integer" value))
+                                                  (:loop (if (eql value 1) java:+true+ java:+false+))))))))))
 
 (defun udp-join-group (socket group &key interface)
   "Join multicast GROUP on SOCKET. IPv4: INTERFACE is the local address of the

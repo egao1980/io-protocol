@@ -161,17 +161,12 @@ and the Lisp socket object say."
 
   ;; --- sockets and errors -----------------------------------------------------
 
-  (defun %errno (e)
-    (sb-bsd-sockets::socket-error-errno e))
-
   (defun %local-error (operation name code &optional cause)
     (error 'io-socket-error
            :code code :cause cause
            :message (format nil "~a ~s failed~@[: ~a~]" operation name
                             (cond (cause (princ-to-string cause))
-                                  ((integerp code)
-                                   #-win32 (sb-int:strerror code)
-                                   #+win32 (%wsa-error-name code))))))
+                                  ((integerp code) (%errno-text code))))))
 
   (defun %make-local-socket (abstract)
     #+win32 (declare (ignore abstract))
@@ -192,8 +187,8 @@ and the Lisp socket object say."
                                 n max name)))))
 
   (defun %addr-in-use-p (errno)
-    #+win32 (or (zerop errno) (= errno 10048))  ; WSAEADDRINUSE, or a lost code
-    #-win32 (= errno #+linux 98 #-linux 48))
+    #+win32 (or (zerop errno) (= errno +eaddrinuse+))  ; or a lost code
+    #-win32 (= errno +eaddrinuse+))
 
   (defun %local-file-kind (name)
     "→ :SOCKET, :OTHER, or NIL when nothing is at NAME."
@@ -243,7 +238,7 @@ socket-error condition."
 UNLINK-STALE. → the file's identity for CLOSE-LISTENER, or NIL (abstract)."
     (handler-case (sb-bsd-sockets:socket-bind sock name)
       (sb-bsd-sockets:socket-error (e)
-        (let ((errno (%errno e)))
+        (let ((errno (%socket-errno e)))
           (unless (and (not abstract) (%addr-in-use-p errno))
             (%local-error "bind" name errno e))
           (ecase (%local-file-kind name)
@@ -261,7 +256,7 @@ UNLINK-STALE. → the file's identity for CLOSE-LISTENER, or NIL (abstract)."
           ;; one more try; a second failure is the answer
           (handler-case (sb-bsd-sockets:socket-bind sock name)
             (sb-bsd-sockets:socket-error (e)
-              (%local-error "bind" name (%errno e) e))))))
+              (%local-error "bind" name (%socket-errno e) e))))))
     (and (not abstract) (%local-file-id name)))
 
   (defun %leave-stale-socket-file (path)
@@ -319,12 +314,12 @@ blocking connect (a local AF_UNIX connect does not wait), then non-blocking."
                      (:again
                       (with-time-left (left end nil 'io-connect-timeout connect-timeout)
                         (sleep (min 0.01d0 (or left 0.01d0)))))
-                     (t (%local-error "connect to" name (%errno state) state))))))
+                     (t (%local-error "connect to" name (%socket-errno state) state))))))
              #+win32
              (let ((state (%start-local-connect sock name)))
                (unless (eq state :connected)
                  (%local-error "connect to" name
-                               (if (typep state 'condition) (%errno state) nil)
+                               (if (typep state 'condition) (%socket-errno state) nil)
                                (and (typep state 'condition) state))))
              (setf ok t)
              sock)
@@ -356,11 +351,7 @@ Windows: AF_UNIX (Windows 10 1803 and later)."
   (multiple-value-bind (name abstract) (%local-name path abstract)
     (%check-local-name-length name abstract)
     (let* ((sock (%local-connect name abstract connect-timeout))
-           (usock (usocket:make-stream-socket
-                   :socket sock
-                   :stream (sb-bsd-sockets:socket-make-stream
-                            sock :input t :output t :buffering :full
-                                 :element-type '(unsigned-byte 8)))))
+           (usock (%stream-usocket sock)))
       (wrap-socket usock :read-timeout read-timeout :write-timeout write-timeout))))
 
 (defun unix-listen (path &key (backlog 128) mode (unlink-stale t) abstract)
@@ -408,7 +399,7 @@ abstract namespace; no file, so no MODE and nothing to remove."
                    (sb-bsd-sockets:socket-listen sock backlog)
                    (setf (sb-bsd-sockets:non-blocking-mode sock) t))
                (sb-bsd-sockets:socket-error (e)
-                 (%local-error "listen on" name (%errno e) e)))
+                 (%local-error "listen on" name (%socket-errno e) e)))
              (prog1 (make-instance 'unix-listener
                                    :socket (usocket:make-stream-server-socket
                                             sock :element-type '(unsigned-byte 8))
@@ -441,6 +432,13 @@ removes the socket file)."
       (when (eq (%portable-file-kind (socket-listener-path listener)) :socket)
         (%portable-unlink (socket-listener-path listener))))))
 
+;; Peer-credential options (socket-peer-credentials, SBCL)
+(defconstant +so-peercred+ 17 "Linux SOL_SOCKET option: struct ucred.")
+(defconstant +sol-local+ 0 "macOS SOL_LOCAL.")
+(defconstant +local-peerpid+ 2 "macOS SOL_LOCAL option: the peer's pid.")
+(defconstant +sio-af-unix-getpeerpid+ #x58000100
+  "Windows WSAIoctl code _WSAIOR(IOC_VENDOR, 256): the AF_UNIX peer's pid.")
+
 (defun socket-peer-credentials (stream)
   "The process at the other end of the Unix-domain STREAM (a DEADLINE-STREAM, or
 a TLS-STREAM's raw stream), as the kernel saw it at connect time. → a plist
@@ -470,15 +468,14 @@ Signals IO-SOCKET-ERROR when STREAM is not a Unix-domain socket."
              (error 'io-socket-error
                     :stream stream :code code
                     :message (format nil "~a failed (not a Unix-domain socket?): ~a"
-                                     operation
-                                     #-win32 (sb-int:strerror code)
-                                     #+win32 (%wsa-error-name code)))))
+                                     operation (%errno-text code)))))
       #+linux
       (let ((v (make-array 3 :element-type '(signed-byte 32) :initial-element 0))
             (len (make-array 1 :element-type '(unsigned-byte 32) :initial-element 12)))
         (sb-sys:with-pinned-objects (v len)
-          ;; SOL_SOCKET, SO_PEERCRED 17: struct ucred { pid_t; uid_t; gid_t; }
-          (when (minusp (%unix-getsockopt fd 1 17 (sb-sys:vector-sap v) (sb-sys:vector-sap len)))
+          ;; struct ucred { pid_t; uid_t; gid_t; }
+          (when (minusp (%unix-getsockopt fd +sol-socket+ +so-peercred+
+                                          (sb-sys:vector-sap v) (sb-sys:vector-sap len)))
             (fail "getsockopt SO_PEERCRED" (sb-alien:get-errno))))
         (list :pid (aref v 0) :uid (ldb (byte 32 0) (aref v 1)) :gid (ldb (byte 32 0) (aref v 2))))
       #+(and (not linux) (not win32))
@@ -492,8 +489,8 @@ Signals IO-SOCKET-ERROR when STREAM is not a Unix-domain socket."
          (let ((pid (make-array 1 :element-type '(signed-byte 32) :initial-element 0))
                (len (make-array 1 :element-type '(unsigned-byte 32) :initial-element 4)))
            (sb-sys:with-pinned-objects (pid len)
-             ;; SOL_LOCAL 0, LOCAL_PEERPID 2
-             (and (zerop (%unix-getsockopt fd 0 2 (sb-sys:vector-sap pid) (sb-sys:vector-sap len)))
+             (and (zerop (%unix-getsockopt fd +sol-local+ +local-peerpid+
+                                           (sb-sys:vector-sap pid) (sb-sys:vector-sap len)))
                   (list :pid (aref pid 0)))))
          (list :uid (aref ids 0) :gid (aref ids 1))))
       #+win32
@@ -501,8 +498,7 @@ Signals IO-SOCKET-ERROR when STREAM is not a Unix-domain socket."
             (n (make-array 1 :element-type '(unsigned-byte 32) :initial-element 0)))
         (multiple-value-bind (rv code)
             (sb-sys:with-pinned-objects (pid n)
-              ;; SIO_AF_UNIX_GETPEERPID = _WSAIOR(IOC_VENDOR, 256)
-              (%ws-call (%wsa-ioctl fd #x58000100 (sb-sys:int-sap 0) 0
+              (%ws-call (%wsa-ioctl fd +sio-af-unix-getpeerpid+ (sb-sys:int-sap 0) 0
                                     (sb-sys:vector-sap pid) 4 (sb-sys:vector-sap n)
                                     (sb-sys:int-sap 0) (sb-sys:int-sap 0))))
           (when (minusp rv)

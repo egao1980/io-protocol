@@ -84,18 +84,12 @@ is declined, unless *IO-DEADLINE* has passed as well."
                       (eql (sb-kernel::timeout-seconds condition)
                            *io-sbcl-deadline-seconds*))
                  (>= (%now) *io-deadline*)))
-    (restart-case
-        (error 'io-timeout :operation :wait :seconds *io-deadline-seconds*)
-      (extend-deadline (seconds)
-        :report "Extend the IO deadline by a number of seconds."
-        :interactive (lambda ()
-                       (format *query-io* "Seconds: ")
-                       (force-output *query-io*)
-                       (list (read *query-io*)))
-        (%extend-io-deadline seconds)
-        (let ((defer (find-restart 'sb-sys:defer-deadline condition)))
-          (when defer
-            (invoke-restart defer seconds)))))))
+    (with-extend-deadline-restart ((seconds)
+                                   (%extend-io-deadline seconds)
+                                   (let ((defer (find-restart 'sb-sys:defer-deadline condition)))
+                                     (when defer
+                                       (invoke-restart defer seconds))))
+      (error 'io-timeout :operation :wait :seconds *io-deadline-seconds*))))
 
 (defun call-with-io-deadline (seconds thunk)
   "Call THUNK with *IO-DEADLINE* at most SECONDS from now. A nested call never

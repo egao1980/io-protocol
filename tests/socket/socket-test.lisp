@@ -303,6 +303,22 @@ condition, seconds from STOP to READ's return), or (values :still-blocked nil)."
     (let ((r (timed (socket-connect "127.0.0.1" port :connect-timeout 5))))
       (ok (typep r 'io-socket-error) (format nil "~a" r)))))
 
+(deftest errno-table-names-map-back
+  ;; io-protocol#84: every +NAME+ the table defines is its code, and the code's
+  ;; name is the first row with that code (EWOULDBLOCK before EAGAIN).
+  (let ((table io-socket::*errno-table*))
+    (ok (plusp (length table)))
+    (dolist (row table)
+      (destructuring-bind (name . code) row
+        (let ((constant (find-symbol (format nil "+~a+" name) :io-socket)))
+          (ok (and constant (eql code (symbol-value constant))) (format nil "+~a+ = ~a" name code))
+          (ok (equal #+win32 (format nil "WSA~a" (car (rassoc code table)))
+                     #-win32 (car (rassoc code table))
+                     (io-socket::%errno-name code))
+              (format nil "~a → ~a" code (io-socket::%errno-name code))))))
+    (ok (stringp (io-socket::%errno-text (cdr (assoc "ECONNREFUSED" table :test #'string=)))))
+    #-win32 (ok (eql io-socket::+eagain+ io-socket::+ewouldblock+))))
+
 ;;; --- buffered and pending input counts --------------------------------------------
 
 (defun pending-reaches (s n &optional (limit 5))

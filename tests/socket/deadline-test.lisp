@@ -52,11 +52,30 @@
     ;; cl+ssl's socket BIO waits like this on the raw descriptor.
     (with-peer (port) #'silent-peer
       (with-stream (s port)
+        ;; Windows SBCL: HANDLE-LISTEN answers T when select() fails (socket_input_available
+        ;; → 0), so the wait can return early on a silent peer (io-protocol#80, ~1.5 % on
+        ;; a busy machine). cl+ssl then reads, gets WANT_READ and waits again: do the
+        ;; same, so only the deadline ends the wait.
         (let* ((fd (deadline-stream-fd s))
                (r (outcomes n (lambda ()
-                                (sb-sys:wait-until-fd-usable fd :input nil nil)))))
+                                (loop (sb-sys:wait-until-fd-usable fd :input nil nil))))))
           (ok (equal r (list (cons :io-timeout n)))
               (format nil "wait-until-fd-usable: ~s" r)))))))
+
+#+sbcl
+(deftest extend-deadline-interactively-on-an-sbcl-wait
+  ;; the SBCL deadline path (%TRANSLATE-SBCL-DEADLINE) has the same prompt
+  (let* ((asked 0)
+         (r (outcome (lambda ()
+                       (handler-bind ((io-timeout
+                                        (lambda (c)
+                                          (incf asked)
+                                          (let ((*query-io* (query-io-from ":x 0.5")))
+                                            (invoke-restart-interactively
+                                             (find-restart 'extend-deadline c))))))
+                         (with-io-deadline (0.2) (sleep 0.4)))))))
+    (ok (eq :value r) (format nil "~s" r))
+    (ok (= 1 asked))))
 
 #+sbcl
 (deftest earlier-foreign-sbcl-deadline-is-not-ours

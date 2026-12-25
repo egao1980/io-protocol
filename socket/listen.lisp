@@ -32,7 +32,7 @@ abstract namespace. NIL for TCP.")
    ;; Windows: loopback UDP socket every accept wait also watches (%MAKE-WAKE)
    (wake :initarg :wake :initform nil)
    ;; (count) of threads inside a wait on FD, as in DEADLINE-STREAM
-   (waiters :initform (list 0))
+   (waiters :initform (atomic-protocol:make-atomic-integer))
    (closed :initform nil))
   (:documentation "A listening TCP socket. Made by SOCKET-LISTEN; SOCKET-ACCEPT
 takes connections from it; CLOSE-LISTENER closes it from any thread."))
@@ -100,8 +100,7 @@ SO_REUSEADDR there lets another socket take a bound port."
                   :code code :cause e
                   :message (format nil "listen on ~a:~a failed: ~a" (%address-text host) port e))))
     #+sbcl
-    (let* ((address (first (handler-case (%resolve host)
-                             ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))
+    (let* ((address (first (%resolve host)))
            (sock (make-instance (if (= 16 (length address))
                                     'sb-bsd-sockets:inet6-socket
                                     'sb-bsd-sockets:inet-socket)
@@ -122,12 +121,11 @@ SO_REUSEADDR there lets another socket take a bound port."
                                        :wake (%make-wake))
                    (setf ok t)))
              (sb-bsd-sockets:socket-error (e)
-               (fail e (sb-bsd-sockets::socket-error-errno e))))
+               (fail e (%socket-errno e))))
         (unless ok
           (sb-bsd-sockets:socket-close sock))))
     #+ecl
-    (let ((address (first (handler-case (%resolve host)
-                            ((or usocket:socket-error usocket:ns-error) (e) (fail e))))))
+    (let ((address (first (%resolve host))))
       (when (= 16 (length address))    ; io-protocol#41
         (error 'io-protocol:io-unimplemented :message "io-socket IPv6 listen on ECL")))
     #-(or sbcl ecl)
@@ -150,23 +148,21 @@ SO_REUSEADDR there lets another socket take a bound port."
   "Accept failures that only mean: no connection to take now (would block,
 interrupted, or the peer gave up before we took it)."
   #-win32
-  (or (= errno sb-unix:eagain)
-      (= errno sb-unix:ewouldblock)
-      (= errno sb-unix:eintr)
-      (= errno #+linux 103 #-linux 53)  ; ECONNABORTED
-      #+linux (= errno 71))             ; EPROTO
+  (or (%retry-errno-p errno)
+      (= errno +econnaborted+)
+      #+linux (= errno +eproto+))
   #+win32
   (or (zerop errno)                     ; lost code (%WS-CALL)
       (%retry-wsa-p errno)
-      (= errno 10053)                   ; WSAECONNABORTED
-      (= errno 10054)))                 ; WSAECONNRESET
+      (= errno +econnaborted+)
+      (= errno +econnreset+)))                 ; WSAECONNRESET
 
 #+sbcl
 (defun %try-accept (l)
   "One non-blocking accept(). → an SB-BSD-SOCKETS socket, or NIL."
   (handler-case (values (sb-bsd-sockets:socket-accept (usocket:socket (socket-listener-socket l))))
     (sb-bsd-sockets:socket-error (e)
-      (let ((errno (sb-bsd-sockets::socket-error-errno e)))
+      (let ((errno (%socket-errno e)))
         (if (or (slot-value l 'closed) (%accept-retry-errno-p errno))
             nil
             (error 'io-socket-error
@@ -180,11 +176,7 @@ interrupted, or the peer gave up before we took it)."
          (progn
            (when nodelay
              (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
-           (prog1 (wrap-socket (usocket:make-stream-socket
-                                :socket sock
-                                :stream (sb-bsd-sockets:socket-make-stream
-                                         sock :input t :output t :buffering :full
-                                              :element-type '(unsigned-byte 8)))
+           (prog1 (wrap-socket (%stream-usocket sock)
                                :read-timeout read-timeout
                                :write-timeout write-timeout)
              (setf ok t)))
@@ -297,7 +289,7 @@ returns. → the connecting socket (close it after the waiters left), or NIL.")
              (progn
                (handler-case (sb-bsd-sockets:socket-shutdown impl :direction :io)
                  (sb-bsd-sockets:socket-error () nil))
-               (when (plusp (car (slot-value listener 'waiters)))
+               (when (%waiting-p listener)
                  (setf poke (%poke listener))))
              #+win32
              (%wake (slot-value listener 'wake)))

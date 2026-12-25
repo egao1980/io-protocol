@@ -40,7 +40,7 @@ Binary streams use the same printed text as UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.13.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.13.1`.
 
 Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
@@ -127,7 +127,7 @@ Every receive goes into the socket's own 64 KiB buffer first, so the full size o
 - `io-timeout` is an `io-protocol:io-error` and a `stream-error`. Readers: `io-timeout-operation` (`:read`, `:write`, `:connect`, `:accept`, `:close` or `:wait`) and `io-timeout-seconds` (the idle window, or the seconds given to `with-io-deadline`). The stream is NIL for connect and accept timeouts and for foreign waits.
 - Subclasses: `io-read-timeout`, `io-write-timeout`, `io-connect-timeout`, `io-close-timeout`, `io-accept-timeout` (0.5.0).
 - `io-socket-error` (`io-error`, `stream-error`; `io-socket-error-code` is errno or the WSA code, `io-socket-error-cause` the wrapped condition or NIL) covers a reset, a refused connect and other socket failures.
-- Restart **`extend-deadline (seconds)`**: keep waiting SECONDS more. For an idle timeout the window restarts; for the absolute deadline `*io-deadline*` moves. The function `(extend-deadline seconds &optional condition)` invokes it, like `cl:continue`.
+- Restart **`extend-deadline (seconds)`**: keep waiting SECONDS more. For an idle timeout the window restarts; for the absolute deadline `*io-deadline*` moves. The function `(extend-deadline seconds &optional condition)` invokes it, like `cl:continue`. SECONDS must be a non-negative real: anything else is a `type-error` before the restart runs *(0.13.1)*; invoked interactively, the restart asks again until it gets one.
 
 ```lisp
 (handler-bind ((stack-io-socket:io-read-timeout

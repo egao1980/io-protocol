@@ -101,6 +101,67 @@ length, 4 or 16."
           (close s :abort t)))
       (ok (eq t (join-within client 5))))))
 
+(defun query-io-from (text)
+  "A *QUERY-IO* that reads TEXT and drops what is written."
+  (make-two-way-stream (make-string-input-stream text) (make-broadcast-stream)))
+
+(deftest extend-deadline-checks-seconds-before-the-restart
+  ;; io-protocol#83: a bad SECONDS is a TYPE-ERROR in the handler, and the wait
+  ;; it was meant to extend is not touched: the timeout goes on as if declined.
+  (with-test-listener (l "127.0.0.1")
+    (let* ((errors '())
+           (r (handler-case
+                  (handler-bind ((io-accept-timeout
+                                   (lambda (c)
+                                     (dolist (bad (list -1 :x "2"))
+                                       (push (handler-case (progn (extend-deadline bad c) :extended)
+                                               (type-error () :type-error))
+                                             errors)))))
+                    (socket-accept l :timeout 0.2))
+                (io-accept-timeout (c) c))))
+      (ok (equal '(:type-error :type-error :type-error) errors) (format nil "~s" errors))
+      (ok (typep r 'io-accept-timeout) (format nil "~a" r)))))
+
+(deftest extend-deadline-restart-checks-seconds
+  ;; INVOKE-RESTART with a bad value: TYPE-ERROR from the restart itself.
+  (with-test-listener (l "127.0.0.1")
+    (let ((r (handler-case
+                 (handler-bind ((io-accept-timeout
+                                  (lambda (c)
+                                    (invoke-restart (find-restart 'extend-deadline c) -1))))
+                   (socket-accept l :timeout 0.2))
+               (type-error () :type-error))))
+      (ok (eq :type-error r) (format nil "~a" r)))))
+
+(deftest extend-deadline-interactively-asks-until-seconds
+  ;; io-protocol#83: the debugger prompt reads with *READ-EVAL* NIL and asks
+  ;; again on a symbol, a negative number or #.: "foo -1 #.(error) 2" → 2.
+  (with-test-listener (l "127.0.0.1")
+    (let* ((port (socket-listener-port l))
+           (client (spawn "late client"
+                          (lambda ()
+                            (sleep 0.5)
+                            (with-stream* (c "127.0.0.1" port)
+                              (write-byte 1 c)
+                              (force-output c)
+                              (sleep 0.5)
+                              t))))
+           (asked 0)
+           (s (handler-bind ((io-accept-timeout
+                               (lambda (c)
+                                 (incf asked)
+                                 (let ((*query-io* (query-io-from "foo -1 #.(error \"read-eval\") 2")))
+                                   (invoke-restart-interactively
+                                    (find-restart 'extend-deadline c))))))
+                (socket-accept l :timeout 0.2))))
+      (unwind-protect
+           (progn
+             (ok (typep s 'deadline-stream))
+             (ok (= 1 asked) "one timeout, extended by 2 s")
+             (ok (eql 1 (read-byte s))))
+        (close s :abort t))
+      (ok (eq t (join-within client 5))))))
+
 (deftest close-listener-wakes-a-waiting-accept
   ;; Linux: close() of a listening descriptor does not wake a thread blocked in
   ;; accept()/poll(). CLOSE-LISTENER must, on every OS.
@@ -130,6 +191,24 @@ length, 4 or 16."
     (close-listener l)
     (dolist (task tasks)
       (ok (equal '(:returned nil) (join-within task 3))))))
+
+(deftest waiter-count-is-atomic
+  ;; io-protocol#88: CLOSE / CLOSE-LISTENER trust this count; plain INCF lost
+  ;; updates outside SBCL. 8 threads × 5000 waits on one listener end at 0.
+  (with-test-listener (l "127.0.0.1")
+    (let* ((inside 0)
+           (tasks (loop for i below 8
+                        collect (spawn (format nil "waiter ~d" i)
+                                       (lambda ()
+                                         (dotimes (k 5000 t)
+                                           (io-socket::%counting-wait (l)
+                                             (when (io-socket::%waiting-p l)
+                                               (incf inside)))))))))
+      (dolist (task tasks)
+        (ok (eq t (join-within task 30))))
+      (ok (plusp inside) "counted while inside")
+      (ok (eql 0 (atomic-protocol:atomic-integer-value (slot-value l 'io-socket::waiters))))
+      (ng (io-socket::%waiting-p l)))))
 
 (deftest close-listener-wakes-a-waiting-accept-ipv6
   (if (not (ipv6-loopback-p))

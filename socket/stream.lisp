@@ -61,7 +61,7 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
    (pipe :initarg :pipe :initform nil)
    ;; (count): threads now inside a wait on FD; CLOSE lets them leave before
    ;; it frees the descriptor
-   (waiters :initform (list 0))))
+   (waiters :initform (atomic-protocol:make-atomic-integer))))
 
 (defmethod print-object ((s deadline-stream) out)
   (print-unreadable-object (s out :type t :identity t)
@@ -88,22 +88,16 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
 EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
   (let ((by-deadline (and *io-deadline*
                           (or (null idle-end) (<= *io-deadline* idle-end)))))
-    (restart-case
-        (let* ((seconds (if by-deadline *io-deadline-seconds* idle-seconds))
-               (timeout (make-condition class :stream stream :seconds seconds)))
-          (when (boundp '*tls-timeout*) (setf *tls-timeout* timeout))
-          (error timeout))
-      (extend-deadline (seconds)
-        :report "Keep waiting for a number of seconds."
-        :interactive (lambda ()
-                       (format *query-io* "Seconds: ")
-                       (force-output *query-io*)
-                       (list (read *query-io*)))
-        (when (boundp '*tls-timeout*) (setf *tls-timeout* nil))
-        (when by-deadline
-          (%extend-io-deadline seconds))
-        (and idle-end
-             (max idle-end (+ (%now) (%seconds->ticks seconds))))))))
+    (with-extend-deadline-restart ((seconds)
+                                   (when (boundp '*tls-timeout*) (setf *tls-timeout* nil))
+                                   (when by-deadline
+                                     (%extend-io-deadline seconds))
+                                   (and idle-end
+                                        (max idle-end (+ (%now) (%seconds->ticks seconds)))))
+      (let* ((seconds (if by-deadline *io-deadline-seconds* idle-seconds))
+             (timeout (make-condition class :stream stream :seconds seconds)))
+        (when (boundp '*tls-timeout*) (setf *tls-timeout* timeout))
+        (error timeout)))))
 
 (defmacro with-time-left ((left end stream class timeout) &body wait)
   "One step of a bounded wait (io-protocol#64). LEFT: seconds to the earlier
@@ -133,14 +127,18 @@ restarts (io-protocol#67)."
 ;;; → a count (0 at EOF for reads), or :TIMEOUT once END has passed.
 
 (defmacro %counting-wait ((stream) &body body)
-  "Run BODY, a wait on STREAM's descriptor, counted in its WAITERS."
-  (let ((cell (gensym "CELL")))
-    `(let ((,cell (slot-value ,stream 'waiters)))
-       #+sbcl (sb-ext:atomic-incf (car ,cell))
-       #-sbcl (incf (car ,cell))
+  "Run BODY, a wait on STREAM's descriptor, counted in its WAITERS (an
+ATOMIC-PROTOCOL:ATOMIC-INTEGER: a reader and a writer thread, or several
+acceptors, may enter at once on every Lisp)."
+  (let ((counter (gensym "WAITERS")))
+    `(let ((,counter (slot-value ,stream 'waiters)))
+       (atomic-protocol:atomic-integer-incf ,counter)
        (unwind-protect (progn ,@body)
-         #+sbcl (sb-ext:atomic-decf (car ,cell))
-         #-sbcl (decf (car ,cell))))))
+         (atomic-protocol:atomic-integer-decf ,counter)))))
+
+(defun %waiting-p (object)
+  "True while a thread is inside a wait on OBJECT's descriptor (%COUNTING-WAIT)."
+  (plusp (atomic-protocol:atomic-integer-value (slot-value object 'waiters))))
 
 (defun %await-waiters (s seconds)
   "After DEADLINE-STREAM-SHUTDOWN: give threads still inside a wait on S's
@@ -148,9 +146,8 @@ descriptor up to SECONDS to leave it, so CLOSE never frees a descriptor that a
 poll() or select() still watches (Linux: a close() does not wake poll(); SBCL
 re-polls a descriptor that reports only POLLNVAL; a reused number would be
 watched instead)."
-  (let ((cell (slot-value s 'waiters))
-        (end (+ (%now) (%seconds->ticks seconds))))
-    (loop while (and (plusp (car cell)) (< (%now) end))
+  (let ((end (+ (%now) (%seconds->ticks seconds))))
+    (loop while (and (%waiting-p s) (< (%now) end))
           do (sleep 0.001))))
 
 (defun %read-some (s buf start end deadline)

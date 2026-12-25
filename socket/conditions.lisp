@@ -46,7 +46,33 @@ idle timeout, or the seconds given to WITH-IO-DEADLINE."))
 
 (defun extend-deadline (seconds &optional condition)
   "Invoke the EXTEND-DEADLINE restart of CONDITION (an IO-TIMEOUT): keep waiting
-SECONDS more. Returns NIL when no such restart is active, like CL:CONTINUE."
+SECONDS more (a non-negative real; else TYPE-ERROR, before the restart runs).
+Returns NIL when no such restart is active, like CL:CONTINUE."
+  (check-type seconds (real 0))
   (let ((restart (find-restart 'extend-deadline condition)))
     (when restart
       (invoke-restart restart seconds))))
+
+(defun %read-seconds ()
+  "EXTEND-DEADLINE's :INTERACTIVE: ask on *QUERY-IO* until it reads a
+non-negative real, with standard syntax and *READ-EVAL* NIL. → (list seconds)."
+  (loop
+    (format *query-io* "~&Seconds to keep waiting: ")
+    (force-output *query-io*)
+    (let ((value (with-standard-io-syntax
+                     (let ((*read-eval* nil))
+                       (handler-case (read *query-io*)
+                         (reader-error () nil))))))
+      (when (typep value '(real 0))
+        (return (list value))))))
+
+(defmacro with-extend-deadline-restart (((seconds) &body on-extend) &body signalling-form)
+  "Run SIGNALLING-FORM with the EXTEND-DEADLINE restart around it: SECONDS
+(checked: a non-negative real) is bound for ON-EXTEND, whose value the
+restart returns."
+  `(restart-case (progn ,@signalling-form)
+     (extend-deadline (,seconds)
+       :report "Keep waiting for a number of seconds."
+       :interactive %read-seconds
+       (check-type ,seconds (real 0))
+       ,@on-extend)))

@@ -37,15 +37,12 @@ progress, and select() + SO_ERROR (%FINISH-CONNECT) decide."
            (loop repeat 3
                  do (multiple-value-bind (rv code) (%ws-connect sock address port)
                       (cond ((not (minusp rv)) (return :connected))
-                            ((= code +wsaeisconn+) (return :connected))
-                            ((or (%retry-wsa-p code) (= code +wsaealready+)
-                                 (= code +wsaeinval+))
+                            ((= code +eisconn+) (return :connected))
+                            ((or (%retry-wsa-p code) (= code +ealready+)
+                                 (= code +einval+))
                              (return :in-progress))
                             ((plusp code) (return code))))
                  finally (return :in-progress))))))
-
-;; usocket's conditions carry no errno; a refused connect gets the OS's code
-(defconstant +econnrefused+ #+linux 111 #+win32 10061 #-(or linux win32) 61)
 
 (defun %ip-octets (address)
   "The octets of ADDRESS (an ip-protocol address), network order."
@@ -195,12 +192,9 @@ refused ::1 came back as a name lookup failure with no code, io-protocol#42.)"
                 (unless done
                   (sb-bsd-sockets:socket-close sock)))))))
     (error 'io-socket-error
-           :code (if (integerp last) last (and last (sb-bsd-sockets::socket-error-errno last)))
+           :code (if (integerp last) last (and last (%socket-errno last)))
            :message (format nil "connect to ~a:~a failed~@[: ~a~]" (%address-text host) port
-                            (if (integerp last)
-                                #-win32 (sb-int:strerror last)
-                                #+win32 (%wsa-error-name last)
-                                last)))))
+                            (if (integerp last) (%errno-text last) last)))))
 
 #-(or sbcl ecl ccl)
 (defun %generic-connect-host (host port seconds nodelay)
@@ -231,11 +225,7 @@ bounds every wait. NODELAY disables Nagle's algorithm."
   (check-type connect-timeout (or null (real 0)))
   #+sbcl
   (let* ((sock (%connect-sbcl host port connect-timeout nodelay))
-         (usock (usocket:make-stream-socket
-                 :socket sock
-                 :stream (sb-bsd-sockets:socket-make-stream
-                          sock :input t :output t :buffering :full
-                               :element-type '(unsigned-byte 8)))))
+         (usock (%stream-usocket sock)))
     (wrap-socket usock :read-timeout read-timeout :write-timeout write-timeout))
   #-sbcl
   (let ((end (%idle-end connect-timeout)))

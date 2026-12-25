@@ -19,14 +19,85 @@
 (defconstant +sol-socket+ #+linux 1 #-linux #xffff)
 (defconstant +so-linger+ #+linux 13 #-linux #x80)
 
+#+(or sbcl ecl)
+(defun %stream-usocket (sock)
+  "A usocket:stream-usocket over the connected SB-BSD-SOCKETS socket SOCK, with a
+fully buffered binary stream (SBCL, and ECL's sockets module)."
+  (usocket:make-stream-socket
+   :socket sock
+   :stream (sb-bsd-sockets:socket-make-stream sock :input t :output t :buffering :full
+                                                   :element-type '(unsigned-byte 8))))
+
+;;; --- errno and Winsock codes (io-protocol#84) -----------------------------------
+
+(defmacro define-errnos (&rest rows)
+  "Each row (NAME &key linux bsd windows) defines +NAME+, the code on this
+platform (NIL where it has none), and a row of *ERRNO-TABLE*."
+  (let ((pairs '()))
+    `(progn
+       ,@(loop for (name . codes) in rows
+               for code = (getf codes #+win32 :windows #+(and linux (not win32)) :linux
+                                #-(or win32 linux) :bsd)
+               for constant = (intern (format nil "+~a+" (symbol-name name)))
+               do (when code (push (cons (symbol-name name) code) pairs))
+               collect `(defconstant ,constant ,code))
+       (defparameter *errno-table* ',(reverse pairs)
+         "(name . code) for every code DEFINE-ERRNOS knows on this platform, in
+row order: the first name of a code is the one %ERRNO-NAME gives."))))
+
+(define-errnos
+    (eintr :linux 4 :bsd 4 :windows 10004)
+    (ewouldblock :linux 11 :bsd 35 :windows 10035)
+  (eagain :linux 11 :bsd 35)
+  (einprogress :linux 115 :bsd 36 :windows 10036)
+  (ealready :linux 114 :bsd 37 :windows 10037)
+  (enotsock :linux 88 :bsd 38 :windows 10038)
+  (emsgsize :linux 90 :bsd 40 :windows 10040)
+  (einval :linux 22 :bsd 22 :windows 10022)
+  (eaddrinuse :linux 98 :bsd 48 :windows 10048)
+  (eaddrnotavail :linux 99 :bsd 49 :windows 10049)
+  (enetdown :linux 100 :bsd 50 :windows 10050)
+  (enetunreach :linux 101 :bsd 51 :windows 10051)
+  (enetreset :linux 102 :bsd 52 :windows 10052)
+  (econnaborted :linux 103 :bsd 53 :windows 10053)
+  (econnreset :linux 104 :bsd 54 :windows 10054)
+  (eisconn :linux 106 :bsd 56 :windows 10056)
+  (enotconn :linux 107 :bsd 57 :windows 10057)
+  (eshutdown :linux 108 :bsd 58 :windows 10058)
+  (etimedout :linux 110 :bsd 60 :windows 10060)
+  (econnrefused :linux 111 :bsd 61 :windows 10061)
+  (ehostunreach :linux 113 :bsd 65 :windows 10065)
+  (eproto :linux 71))
+
+(defun %errno-name (code)
+  "CODE's name from *ERRNO-TABLE* (\"ECONNRESET\"; on Windows \"WSAECONNRESET\"), or
+NIL. Windows: 0 is a lost code (%WS-CALL), and an unknown one \"WSA error\"."
+  (let ((name (car (rassoc code *errno-table*))))
+    #+win32 (cond ((eql code 0) "WSA error code lost")
+                  (name (format nil "WSA~a" name))
+                  (t "WSA error"))
+    #-win32 name))
+
+(defun %errno-text (code)
+  "The text of the OS error CODE, for messages, on every Lisp."
+  #+(and sbcl (not win32)) (sb-int:strerror code)
+  #+(and sbcl win32) (%errno-name code)
+  #+ccl (ccl::%strerror code)
+  #+ecl (%ecl-strerror code)
+  #-(or sbcl ccl ecl) (or (%errno-name code) code))
+
+#+sbcl
+(defun %socket-errno (condition)
+  "The errno (Windows: WSA code) of an SB-BSD-SOCKETS:SOCKET-ERROR. The one use
+of that SBCL internal reader (internals.lisp)."
+  (sb-bsd-sockets::socket-error-errno condition))
+
 #+sbcl
 (progn
   (defun %socket-error (operation code)
     (error 'io-socket-error
            :code code
-           :message (format nil "~(~a~) failed: ~a" operation
-                            #-win32 (sb-int:strerror code)
-                            #+win32 (%wsa-error-name code))))
+           :message (format nil "~(~a~) failed: ~a" operation (%errno-text code))))
 
   #-win32
   (progn
@@ -53,9 +124,9 @@
 
     (declaim (inline %retry-errno-p))
     (defun %retry-errno-p (errno)
-      (or (= errno sb-unix:eagain)
-          (= errno sb-unix:ewouldblock)
-          (= errno sb-unix:eintr)))
+      (or (= errno +eagain+)
+          (= errno +ewouldblock+)
+          (= errno +eintr+)))
 
     (defun %sys-recv (fd buf start end)
       (declare (type octets buf) (type fixnum start end))
@@ -156,28 +227,9 @@ foreign call does not do. Elsewhere ioctl FIONREAD (Linux SIOCINQ #x541B, BSD
       (argp sb-sys:system-area-pointer))
     (sb-alien:define-alien-routine ("WSAGetLastError" %wsa-last-error) sb-alien:int)
 
-    (defconstant +wsaeintr+ 10004)
-    (defconstant +wsaewouldblock+ 10035)
-    (defconstant +wsaeinprogress+ 10036)
-    (defconstant +wsaeinval+ 10022)
-    (defconstant +wsaealready+ 10037)
-    (defconstant +wsaeisconn+ 10056)
-
-    (defun %wsa-error-name (code)
-      (case code
-        (0 "WSA error code lost")
-        (10004 "WSAEINTR") (10022 "WSAEINVAL") (10035 "WSAEWOULDBLOCK")
-        (10036 "WSAEINPROGRESS") (10037 "WSAEALREADY")
-        (10038 "WSAENOTSOCK") (10049 "WSAEADDRNOTAVAIL") (10050 "WSAENETDOWN")
-        (10051 "WSAENETUNREACH") (10052 "WSAENETRESET") (10053 "WSAECONNABORTED")
-        (10054 "WSAECONNRESET") (10056 "WSAEISCONN") (10057 "WSAENOTCONN")
-        (10058 "WSAESHUTDOWN") (10060 "WSAETIMEDOUT")
-        (10061 "WSAECONNREFUSED") (10065 "WSAEHOSTUNREACH")
-        (t "WSA error")))
-
     (declaim (inline %retry-wsa-p))
     (defun %retry-wsa-p (code)
-      (or (= code +wsaewouldblock+) (= code +wsaeintr+) (= code +wsaeinprogress+)))
+      (or (= code +ewouldblock+) (= code +eintr+) (= code +einprogress+)))
 
     (defmacro %ws-call (form)
       "Evaluate FORM, one Winsock call returning an integer, and read
