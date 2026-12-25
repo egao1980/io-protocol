@@ -220,8 +220,11 @@ and the Lisp socket object say."
 socket-error condition."
     (handler-case (progn (sb-bsd-sockets:socket-connect sock name) :connected)
       (sb-bsd-sockets:socket-error (e)
-        (cond ((%connect-in-progress-p e) :in-progress)
-              ((typep e 'sb-bsd-sockets:try-again-error) :again) ; Linux: backlog full
+        (cond ((eql (%socket-errno e) +eagain+) :again) ; Linux: backlog full
+              ;; SB-BSD-SOCKETS signals INTERRUPTED-ERROR for EAGAIN too: test it
+              ;; first, or a full backlog passes as a connect in progress (#89)
+              ((%connect-in-progress-p e) :in-progress)
+              ((typep e 'sb-bsd-sockets:try-again-error) :again)
               (t e)))))
 
   (defun %local-live-p (name abstract)
@@ -345,7 +348,7 @@ Windows: AF_UNIX (Windows 10 1803 and later)."
       (error 'io-protocol:io-unimplemented
              :message "io-socket abstract Unix-domain names need SBCL"))
     (%check-portable-name-length name)
-    (wrap-socket (%portable-local-connect name)
+    (wrap-socket (%portable-local-connect name connect-timeout)
                  :read-timeout read-timeout :write-timeout write-timeout))
   #+sbcl
   (multiple-value-bind (name abstract) (%local-name path abstract)
@@ -412,7 +415,7 @@ abstract namespace; no file, so no MODE and nothing to remove."
         (unless ok
           (sb-bsd-sockets:socket-close sock)
           (when file-id
-            (ignore-errors (%unlink name))))))))
+            (%unlink name)))))))
 
 (defmacro with-unix-listener ((var path &rest keys) &body body)
   "Run BODY with VAR bound to (UNIX-LISTEN PATH . KEYS), closed after (which

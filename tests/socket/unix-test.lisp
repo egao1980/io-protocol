@@ -102,6 +102,40 @@
     (close-listener l)
     (ok (equal '(:returned nil) (join-within task 3)) "close-listener woke accept")))
 
+(defun connect-until-refused (fn)
+  "Call FN (a connect) until it does not return a DEADLINE-STREAM, at most 32
+times. → (values the condition or NIL, its seconds, the streams it made)."
+  (let ((held '()))
+    (loop repeat 32
+          do (multiple-value-bind (r secs) (timed (funcall fn))
+               (if (typep r 'deadline-stream)
+                   (push r held)
+                   (return-from connect-until-refused (values r secs held)))))
+    (values nil 0 held)))
+
+(deftest unix-connect-to-a-full-backlog-is-bounded
+  ;; io-protocol#89: a listener that never accepts. Linux: a connect to its
+  ;; full backlog waits, so CONNECT-TIMEOUT and *IO-DEADLINE* must bound it.
+  ;; Elsewhere it may be refused at once.
+  #+(and ecl linux)
+  (skip "ECL (postponed): a blocking AF_UNIX connect waits on a full backlog")
+  #-(and ecl linux)
+  (let ((path (unix-temp-path)))
+    (with-unix-test-listener (l path :backlog 1)
+      (multiple-value-bind (r secs held)
+          (connect-until-refused (lambda () (unix-connect path :connect-timeout 0.3)))
+        (unwind-protect
+             (progn
+               (ok (typep r '(or io-socket-error io-timeout)) (format nil "~a" r))
+               (ok (<= secs (+ 0.3 *slack*)) (format nil "ended in ~,2f s" secs))
+               #+linux
+               (ok (typep r 'io-connect-timeout) "Linux: a full backlog waits, then times out")
+               #+linux
+               (multiple-value-bind (r secs) (timed (with-io-deadline (0.3) (unix-connect path)))
+                 (ok (typep r 'io-timeout) (format nil "~a" r)) ; SBCL: the :wait timeout of sb-sys:with-deadline
+                 (ok (<= secs (+ 0.3 *slack*)) (format nil "*io-deadline*: ~,2f s" secs))))
+          (dolist (c held) (close c :abort t)))))))
+
 (deftest unix-stale-socket-file
   (let ((path (unix-temp-path)))
     ;; A socket file nobody listens on: bound, then closed without unlink.
@@ -200,8 +234,6 @@
     (with-unix-test-listener (l (format nil "~c~a" (code-char 0) name))
       (unix-round-trip l name :abstract t))))
 
-;; ABCL loads no OpenSSL: io-socket/tls is not in its test system.
-#-abcl
 (deftest unix-tls-over-unix-socket
   (let ((path (unix-temp-path)))
     (with-unix-test-listener (l path)

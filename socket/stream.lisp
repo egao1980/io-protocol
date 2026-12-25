@@ -78,6 +78,21 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
   (when (slot-value s 'closed)
     (error 'io-socket-error :stream s :message "stream is closed")))
 
+(deftype %socket-cleanup-error ()
+  "What closing or shutting down a socket that is already dead signals. Clean-up
+sites drop these and let anything else (a programming error) through."
+  '(or usocket:socket-error stream-error
+    #+(or sbcl ecl) sb-bsd-sockets:socket-error
+    #+ccl ccl:socket-error
+    #+abcl java:java-exception))
+
+(defun %log-peer (s)
+  "S's peer for a log line (io-protocol#96): \"host:port\", or NIL when S is not
+a DEADLINE-STREAM or has no IP peer."
+  (when (typep s 'deadline-stream)
+    (let ((host (slot-value s 'peer-host)))
+      (and host (format nil "~a:~a" (%address-text host) (slot-value s 'peer-port))))))
+
 ;;; --- timeouts ----------------------------------------------------------------
 
 (declaim (inline %idle-end))
@@ -99,6 +114,8 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
                                         (max idle-end (+ (%now) (%seconds->ticks seconds)))))
       (let* ((seconds (if by-deadline *io-deadline-seconds* idle-seconds))
              (timeout (make-condition class :stream stream :seconds seconds)))
+        (stack-log:debug "io-socket timeout" :condition class :seconds seconds
+                                             :deadline (and by-deadline t) :peer (%log-peer stream))
         (when (boundp '*tls-timeout*) (setf *tls-timeout* timeout))
         (error timeout)))))
 
@@ -530,7 +547,11 @@ IO-SOCKET-ERROR on a closed stream or when the kernel call fails.
   #-sbcl
   (progn
     ;; no kernel count here: pull what is readable now into the buffer
-    (ignore-errors (%pull-available stream))
+    (handler-case (%pull-available stream)
+      ;; a usocket stream (CCL) or a channel (ABCL) failed: as SBCL's kernel call
+      ((or usocket:socket-error stream-error #+abcl java:java-exception) (e)
+        (error 'io-socket-error :stream stream :cause e
+                                :message (format nil "receive failed: ~a" e))))
     (values (deadline-stream-buffered-input stream) nil)))
 
 (defun deadline-stream-peer-host (stream)
@@ -599,7 +620,9 @@ datagram here."
     (setf (slot-value stream 'shut) t)
     (if (slot-value stream 'pipe)
         #+(and sbcl win32) (%pipe-wake stream) #-(and sbcl win32) nil
-        (ignore-errors (%usocket-shutdown (deadline-stream-socket stream))))
+        (handler-case (%usocket-shutdown (deadline-stream-socket stream))
+          ;; the socket is already dead: nothing left to shut down
+          (%socket-cleanup-error () nil)))
     #+sbcl
     (%wake (slot-value stream 'wake)))
   nil)
@@ -620,7 +643,14 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
            (unless (or abort flushed)
              (%flush s 'io-close-timeout)
              (setf flushed t))
-        (setf (slot-value s 'closed) t)
+        (progn
+          (setf (slot-value s 'closed) t)
+          (let ((dropped (- (slot-value s 'opos) (slot-value s 'ostart))))
+            (cond (flushed (stack-log:debug "io-socket closed" :peer (%log-peer s)))
+                  ((plusp dropped)
+                   (stack-log:warn "io-socket close reset the connection" :peer (%log-peer s)
+                                                                          :dropped dropped))
+                  (t (stack-log:debug "io-socket closed" :peer (%log-peer s) :reset t)))))
         (deadline-stream-shutdown s)
         (%await-waiters s 1)
         #+(and sbcl win32)
@@ -650,8 +680,9 @@ that thread's writes) or DEADLINE-STREAM-SHUTDOWN."
   #+abcl
   (let ((ch (usocket:socket usock)))
     (when (%java-channel-p ch)
-      (ignore-errors (java:jcall "shutdownInput" ch))
-      (ignore-errors (java:jcall "shutdownOutput" ch))
+      ;; each direction may already be shut, or the channel closed
+      (handler-case (java:jcall "shutdownInput" ch) (java:java-exception () nil))
+      (handler-case (java:jcall "shutdownOutput" ch) (java:java-exception () nil))
       (return-from %usocket-shutdown nil)))
   (usocket:socket-shutdown usock :io))
 
@@ -699,12 +730,16 @@ connect / accept)."
               #+ccl
               ((not (member (ccl:socket-address-family impl) '(:internet :internet6)))
                (values nil nil))
-              (t (multiple-value-call #'%ip-peer (usocket:get-peer-name usock)))))
+              (t (multiple-value-bind (host port) (usocket:get-peer-name usock)
+                   ;; Bound, not passed with multiple-value-call: a Windows AF_UNIX socket
+                   ;; answers one NIL (#93).
+                   (%ip-peer host port)))))
     ((or usocket:socket-error usocket:ns-error
          #+(or sbcl ecl) sb-bsd-sockets:socket-error
          #+ccl ccl:socket-error
          #+abcl java:java-exception)
-        ()
+        (e)
+      (stack-log:debug "io-socket peer lookup failed" :error (princ-to-string e))
       (values nil nil))))
 
 (defun wrap-socket (socket &key read-timeout write-timeout)
