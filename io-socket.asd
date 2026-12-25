@@ -43,6 +43,7 @@
                (:file "deadline-test")
                (:file "listen-test")
                (:file "tls-eof-test" :if-feature (:not :abcl))
+               (:file "tls-client-test" :if-feature (:not :abcl))
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")
