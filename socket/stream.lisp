@@ -699,7 +699,10 @@ connect / accept)."
               #+ccl
               ((not (member (ccl:socket-address-family impl) '(:internet :internet6)))
                (values nil nil))
-              (t (multiple-value-call #'%ip-peer (usocket:get-peer-name usock)))))
+              (t (multiple-value-bind (host port) (usocket:get-peer-name usock)
+                   ;; Bound, not passed with multiple-value-call: a Windows AF_UNIX socket
+                   ;; answers one NIL (#93).
+                   (%ip-peer host port)))))
     ((or usocket:socket-error usocket:ns-error
          #+(or sbcl ecl) sb-bsd-sockets:socket-error
          #+ccl ccl:socket-error
