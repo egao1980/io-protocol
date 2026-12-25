@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.14.0"
+  :version "0.15.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -43,6 +43,7 @@
                (:file "deadline-test")
                (:file "listen-test")
                (:file "tls-eof-test" :if-feature (:not :abcl))
+               (:file "tls-client-test" :if-feature (:not :abcl))
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")
