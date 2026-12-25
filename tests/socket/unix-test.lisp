@@ -132,7 +132,7 @@ times. → (values the condition or NIL, its seconds, the streams it made)."
                (ok (typep r 'io-connect-timeout) "Linux: a full backlog waits, then times out")
                #+linux
                (multiple-value-bind (r secs) (timed (with-io-deadline (0.3) (unix-connect path)))
-                 (ok (typep r 'io-connect-timeout) (format nil "~a" r))
+                 (ok (typep r 'io-timeout) (format nil "~a" r)) ; SBCL: the :wait timeout of sb-sys:with-deadline
                  (ok (<= secs (+ 0.3 *slack*)) (format nil "*io-deadline*: ~,2f s" secs))))
           (dolist (c held) (close c :abort t)))))))
 
