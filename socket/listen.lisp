@@ -100,8 +100,7 @@ SO_REUSEADDR there lets another socket take a bound port."
                   :code code :cause e
                   :message (format nil "listen on ~a:~a failed: ~a" (%address-text host) port e))))
     #+sbcl
-    (let* ((address (first (handler-case (%resolve host)
-                             ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))
+    (let* ((address (first (%resolve host)))
            (sock (make-instance (if (= 16 (length address))
                                     'sb-bsd-sockets:inet6-socket
                                     'sb-bsd-sockets:inet-socket)
@@ -126,8 +125,7 @@ SO_REUSEADDR there lets another socket take a bound port."
         (unless ok
           (sb-bsd-sockets:socket-close sock))))
     #+ecl
-    (let ((address (first (handler-case (%resolve host)
-                            ((or usocket:socket-error usocket:ns-error) (e) (fail e))))))
+    (let ((address (first (%resolve host))))
       (when (= 16 (length address))    ; io-protocol#41
         (error 'io-protocol:io-unimplemented :message "io-socket IPv6 listen on ECL")))
     #-(or sbcl ecl)
@@ -180,11 +178,7 @@ interrupted, or the peer gave up before we took it)."
          (progn
            (when nodelay
              (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
-           (prog1 (wrap-socket (usocket:make-stream-socket
-                                :socket sock
-                                :stream (sb-bsd-sockets:socket-make-stream
-                                         sock :input t :output t :buffering :full
-                                              :element-type '(unsigned-byte 8)))
+           (prog1 (wrap-socket (%stream-usocket sock)
                                :read-timeout read-timeout
                                :write-timeout write-timeout)
              (setf ok t)))

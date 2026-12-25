@@ -49,10 +49,16 @@
         (ok (typep r 'io-socket-error) (format nil "~s: ~a" host r))))))
 
 (deftest unknown-host-is-a-socket-error
+  ;; io-protocol#85: one message for every call, from %RESOLVE
   (with-resolver (#'unknown-host-resolver)
     (dolist (call (list (lambda () (socket-connect "no-such-host.test" 9 :connect-timeout 1))
-                        (lambda () (socket-listen "no-such-host.test" 0))))
+                        (lambda () (socket-listen "no-such-host.test" 0))
+                        (lambda () (udp-open :host "no-such-host.test"))
+                        (lambda () (udp-open :connect-host "no-such-host.test" :connect-port 9))))
       (let ((r (timed (funcall call))))
         (ok (typep r 'io-socket-error) (format nil "~a" r))
         (ok (and (typep r 'io-socket-error)
-                 (typep (io-socket-error-cause r) 'usocket:ns-error)))))))
+                 (typep (io-socket-error-cause r) 'usocket:ns-error)))
+        (ok (and (typep r 'io-socket-error)
+                 (search "cannot resolve no-such-host.test" (princ-to-string r)))
+            (format nil "message: ~a" r))))))

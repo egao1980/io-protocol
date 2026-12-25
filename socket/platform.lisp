@@ -19,6 +19,15 @@
 (defconstant +sol-socket+ #+linux 1 #-linux #xffff)
 (defconstant +so-linger+ #+linux 13 #-linux #x80)
 
+#+(or sbcl ecl)
+(defun %stream-usocket (sock)
+  "A usocket:stream-usocket over the connected SB-BSD-SOCKETS socket SOCK, with a
+fully buffered binary stream (SBCL, and ECL's sockets module)."
+  (usocket:make-stream-socket
+   :socket sock
+   :stream (sb-bsd-sockets:socket-make-stream sock :input t :output t :buffering :full
+                                                   :element-type '(unsigned-byte 8))))
+
 #+sbcl
 (progn
   (defun %socket-error (operation code)

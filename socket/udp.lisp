@@ -167,9 +167,6 @@ an octet vector of 4 or 16."
   (defun %udp-fail (what e)
     (error 'io-socket-error :cause e :message (format nil "~a: ~a" what e)))
 
-  (defun %wildcard (v6)
-    (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
-
   #+ecl
   (defun %ecl-udp (local-address local-port remote-address remote-port)
     ;; usocket 0.8.9 on ECL cannot open a datagram socket without a peer
@@ -259,6 +256,20 @@ REMOTE-ADDRESS:REMOTE-PORT when given. REUSE: SO_REUSEADDR before bind (CCL, ABC
                            (%address-text remote-address) remote-port)
                    e)))))
 
+(defun %wildcard (v6)
+  (if v6 (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0) (vector 0 0 0 0)))
+
+(defun %udp-bind-address (host family connect-addresses)
+  "The local address UDP-OPEN binds: HOST's first address; else the wildcard of
+FAMILY, or with no FAMILY of CONNECT-ADDRESSES' first (IPv6 for 16 octets);
+else the IPv4 wildcard."
+  (cond (host (first (%resolve host)))
+        ((or (eq family :ipv6)
+             (and (null family) connect-addresses
+                  (= 16 (length (first connect-addresses)))))
+         (%wildcard t))
+        (t (%wildcard nil))))
+
 (defun udp-open (&key host (port 0) connect-host connect-port family
                       reuse-address broadcast read-timeout write-timeout)
   "Open a UDP socket bound to HOST:PORT. → a UDP-SOCKET. HOST defaults to the
@@ -274,20 +285,14 @@ signals IO-SOCKET-ERROR."
   (check-type read-timeout (or null (real 0)))
   (check-type write-timeout (or null (real 0)))
   #-sbcl
-  (let* ((address (cond (host (first (handler-case (%resolve host)
-                                       ((or usocket:socket-error usocket:ns-error) (e)
-                                         (%udp-fail (format nil "cannot resolve ~a" host) e)))))
-                        ((or (eq family :ipv6)
-                             (and (null family) connect-host
-                                  (= 16 (length (first (%resolve connect-host))))))
-                         (%wildcard t))
-                        (t (%wildcard nil))))
+  (let* ((connects (and connect-host (%resolve connect-host)))
+         (address (%udp-bind-address host family connects))
          (v6 (= 16 (length address)))
          (remote (and #+ecl
                       (or (not v6)    ; io-protocol#41
                           (error 'io-protocol:io-unimplemented :message "io-socket IPv6 UDP on ECL"))
                       connect-host
-                      (let ((r (find (if v6 16 4) (%resolve connect-host) :key #'length)))
+                      (let ((r (find (if v6 16 4) connects :key #'length)))
                         (or r (error 'io-socket-error
                                      :message (format nil "~a has no ~:[IPv4~;IPv6~] address"
                                                       connect-host v6))))))
@@ -312,17 +317,9 @@ signals IO-SOCKET-ERROR."
       (unless ok
         (ignore-errors (usocket:socket-close us)))))
   #+sbcl
-  (let* ((address (cond (host (first (handler-case (%resolve host)
-                                       ((or usocket:socket-error usocket:ns-error) (e)
-                                         (error 'io-socket-error
-                                                :cause e
-                                                :message (format nil "cannot resolve ~a: ~a"
-                                                                 host e))))))
-                        ((or (eq family :ipv6)
-                             (and (null family) connect-host
-                                  (= 16 (length (first (%resolve connect-host))))))
-                         (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
-                        (t (vector 0 0 0 0))))
+  (let* ((address (%udp-bind-address host family
+                                     (and connect-host (null host) (null family)
+                                          (%resolve connect-host))))
          (sock (make-instance (if (= 16 (length address))
                                   'sb-bsd-sockets:inet6-socket
                                   'sb-bsd-sockets:inet-socket)

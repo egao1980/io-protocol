@@ -356,11 +356,7 @@ Windows: AF_UNIX (Windows 10 1803 and later)."
   (multiple-value-bind (name abstract) (%local-name path abstract)
     (%check-local-name-length name abstract)
     (let* ((sock (%local-connect name abstract connect-timeout))
-           (usock (usocket:make-stream-socket
-                   :socket sock
-                   :stream (sb-bsd-sockets:socket-make-stream
-                            sock :input t :output t :buffering :full
-                                 :element-type '(unsigned-byte 8)))))
+           (usock (%stream-usocket sock)))
       (wrap-socket usock :read-timeout read-timeout :write-timeout write-timeout))))
 
 (defun unix-listen (path &key (backlog 128) mode (unlink-stale t) abstract)
