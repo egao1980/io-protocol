@@ -283,7 +283,18 @@ a connection to accept. → true when it has."
                 (coerce (loop for i below (java:jarray-length bytes)
                               collect (logand 255 (java:jarray-ref bytes i)))
                         '(simple-array (unsigned-byte 8) (*))))
-              (java:jcall "getPort" a)))))
+              (java:jcall "getPort" a))))
+  (defun %abcl-channel-peer (ch)
+    "→ (values address-octets port) of CH's remote InetSocketAddress, or
+(values NIL NIL) when it has none (Unix-domain channel, not connected)."
+    (let ((a (java:jcall "getRemoteAddress" ch)))
+      (if (and a (java:jinstance-of-p a "java.net.InetSocketAddress"))
+          (values (let ((bytes (java:jcall "getAddress" (java:jcall "getAddress" a))))
+                    (coerce (loop for i below (java:jarray-length bytes)
+                                  collect (logand 255 (java:jarray-ref bytes i)))
+                            '(simple-array (unsigned-byte 8) (*))))
+                  (java:jcall "getPort" a))
+          (values nil nil)))))
 
 ;;; --- Unix-domain files ---------------------------------------------------------------
 

@@ -40,7 +40,7 @@ Binary streams use the same printed text as UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.13.1`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.14.0`.
 
 Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
@@ -66,6 +66,7 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 | `socket-connect host port &key connect-timeout read-timeout write-timeout (nodelay t)` | TCP connect → `deadline-stream`. Timeouts in seconds or NIL (no bound). |
 | `wrap-socket usocket &key read-timeout write-timeout` | Wrap a connected `usocket:stream-usocket`. Do no further I/O on its own stream. |
 | `deadline-stream-socket` / `deadline-stream-fd` | The usocket and the OS descriptor (SBCL; NIL elsewhere). |
+| `deadline-stream-peer-host` / `deadline-stream-peer-port` | The peer's address, an octet vector (4 for IPv4, 16 for IPv6, network order, as the kernel reports it), and its port. `socket-connect`: the server; `socket-accept`: the client. Read once when the stream is made, so still there after `close`. NIL for Unix-domain sockets and named pipes (and if the lookup failed). For a `tls-stream`, ask its `tls-stream-raw`. *(0.14.0)* |
 | `deadline-stream-read-timeout` / `-write-timeout` | `setf`-able idle windows. |
 | `read-byte`, `read-sequence`, `write-byte`, `write-sequence`, `listen`, `finish-output`, `force-output`, `clear-output` | Gray methods. Large `read-sequence`/`write-sequence` on an octet vector go straight to the socket. |
 | `deadline-stream-buffered-input stream` | Octets already read from the socket into the stream's input buffer and not yet consumed (0 once closed). Never blocks. *(0.4.0)* |
@@ -84,6 +85,8 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
         while s                                            ; NIL once the listener is closed
         do (serve s)))                                     ; S is a deadline-stream
 ```
+
+Each accepted stream knows its client: `deadline-stream-peer-host` / `deadline-stream-peer-port` *(0.14.0)*. Text form through ip-protocol, for the peer and for `socket-listener-host` alike: `(ip-protocol:ip-string (ip-protocol:ip-from-octets (stack-io-socket:deadline-stream-peer-host s)))` → `"127.0.0.1"`, `"::1"` (RFC 5952).
 
 | API | |
 |-----|--|

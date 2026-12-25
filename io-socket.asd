@@ -1,5 +1,5 @@
 (defsystem "io-socket"
-  :version "0.13.1"
+  :version "0.14.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -46,6 +46,7 @@
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")
+               (:file "peer-test")
                (:file "pipe-test")
                (:file "resolve-test")
                (:file "object-stream-test"))
