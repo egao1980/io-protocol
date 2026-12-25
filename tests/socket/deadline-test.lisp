@@ -63,6 +63,21 @@
               (format nil "wait-until-fd-usable: ~s" r)))))))
 
 #+sbcl
+(deftest extend-deadline-interactively-on-an-sbcl-wait
+  ;; the SBCL deadline path (%TRANSLATE-SBCL-DEADLINE) has the same prompt
+  (let* ((asked 0)
+         (r (outcome (lambda ()
+                       (handler-bind ((io-timeout
+                                        (lambda (c)
+                                          (incf asked)
+                                          (let ((*query-io* (query-io-from ":x 0.5")))
+                                            (invoke-restart-interactively
+                                             (find-restart 'extend-deadline c))))))
+                         (with-io-deadline (0.2) (sleep 0.4)))))))
+    (ok (eq :value r) (format nil "~s" r))
+    (ok (= 1 asked))))
+
+#+sbcl
 (deftest earlier-foreign-sbcl-deadline-is-not-ours
   (ok (eq :deadline-timeout
           (outcome (lambda ()
