@@ -46,6 +46,7 @@
                (:file "udp-test")
                (:file "ipv6-test")
                (:file "unix-test")
+               (:file "peer-test")
                (:file "pipe-test")
                (:file "resolve-test")
                (:file "object-stream-test"))
