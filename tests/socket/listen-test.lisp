@@ -227,6 +227,42 @@ length, 4 or 16."
                (error (e) e))))
       (ok (typep r 'io-socket-error) (format nil "~a" r)))))
 
+;;; io-protocol#101: on Windows a child process got a copy of every open
+;;; socket, so a port stayed bound, and a peer saw no end of stream, for as
+;;; long as the child lived.
+
+(defun call-beside-a-child (function)
+  "Call FUNCTION while a child process, started now, is alive."
+  (let ((child (uiop:launch-program (if (uiop:os-windows-p)
+                                        '("ping" "-n" "60" "127.0.0.1")
+                                        '("sleep" "60")))))
+    (unwind-protect (progn (funcall function)
+                      (ok (uiop:process-alive-p child) "the child still runs"))
+      (uiop:terminate-process child :urgent t)
+      (uiop:wait-process child))))
+
+(deftest child-process-does-not-keep-the-port
+  (let* ((listener (socket-listen "127.0.0.1" 0))
+         (port (socket-listener-port listener)))
+    (call-beside-a-child
+     (lambda ()
+       (close-listener listener)
+       (let ((again (handler-case (socket-listen "127.0.0.1" port)
+                      (io-socket-error (e) e))))
+         (ok (typep again 'socket-listener) (format nil "~a" again))
+         (when (typep again 'socket-listener) (close-listener again)))))))
+
+(deftest child-process-does-not-keep-a-connection-open
+  (with-test-listener (l "127.0.0.1")
+    (with-stream* (client "127.0.0.1" (socket-listener-port l) :read-timeout 3)
+      (let ((server (socket-accept l :timeout 5)))
+        (call-beside-a-child
+         (lambda ()
+           (close server)
+           (ok (eq :eof (handler-case (read-byte client nil :eof)
+                          (io-socket-error (e) e)))
+               "the peer sees the close")))))))
+
 (deftest with-listener-closes
   (let (saved)
     (with-listener (l "127.0.0.1" 0)

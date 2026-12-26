@@ -114,6 +114,7 @@ SO_REUSEADDR there lets another socket take a bound port."
                  (sb-bsd-sockets:socket-bind sock address port)
                  (sb-bsd-sockets:socket-listen sock backlog)
                  (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+                 (%prepare-fd (sb-bsd-sockets:socket-file-descriptor sock))
                  (prog1 (make-instance 'socket-listener
                                        :socket (usocket:make-stream-server-socket
                                                 sock :element-type '(unsigned-byte 8))
