@@ -32,6 +32,41 @@ three REPLY octets. → a SPAWN task whose result is the octets read, as a list.
     (read-sequence buf tls)
     (coerce buf 'list)))
 
+(deftest wrap-tls-server-round-trip
+  ;; #104: the handshake on a stream SOCKET-ACCEPT gave. A read timeout leaves
+  ;; the connection usable: the server can still answer.
+  (with-tls-ready
+    (with-test-listener (l "127.0.0.1")
+      (let* ((server
+               (spawn "wrap-tls-server"
+                      (lambda ()
+                        (let* ((raw (socket-accept l :timeout 5 :read-timeout 0.5
+                                                     :write-timeout 5))
+                               (s (wrap-tls-server
+                                   raw :certificate (cert-path "server.crt")
+                                   :key (cert-path "server.key")
+                                   :handshake-timeout 5))
+                               (buf (octets 3)))
+                          (unwind-protect
+                               (progn
+                                 (read-sequence buf s)
+                                 (let ((late (handler-case (read-byte s)
+                                               (io-read-timeout () :timeout))))
+                                   (write-sequence (octets 3 6) s)
+                                   (force-output s)
+                                   (list (eq raw (tls-stream-raw s)) late
+                                         (coerce buf 'list))))
+                            (close s))))))
+             (tls (tls-connect "127.0.0.1" (socket-listener-port l)
+                               :connect-timeout 5 :read-timeout 5 :write-timeout 5
+                               :hostname "localhost" :verify nil :strict-eof t)))
+        (unwind-protect
+             (progn
+               (ok (equal '(6 6 6) (tls-client-exchange tls)) "answered after the timeout")
+               (ok (null (read-byte tls nil)) "a clean end (close_notify)"))
+          (close tls))
+        (ok (equal '(t :timeout (5 5 5)) (join-within server 5)))))))
+
 (defun not-tls-peer (conn release)
   "Answers a ClientHello with plain HTTP, then closes."
   (declare (ignore release))
@@ -142,3 +177,18 @@ three REPLY octets. → a SPAWN task whose result is the octets read, as a list.
       (ok (signals (wrap-tls-client raw :verify nil :handshake-timeout -1) 'type-error)
           "HANDSHAKE-TIMEOUT must be NIL or (real 0)")
       (ok (open-stream-p raw) "an argument error leaves RAW open"))))
+
+(deftest wrap-tls-server-handshake-is-bounded
+  ;; a client that connects and never sends a ClientHello
+  (ok (signals (wrap-tls-server 42) 'type-error) "RAW must be a deadline-stream")
+  (with-tls-ready
+    (with-peer (port) #'silent-peer
+      (let ((raw (socket-connect "127.0.0.1" port :connect-timeout 5
+                                                  :read-timeout 0.5 :write-timeout 0.5)))
+        (multiple-value-bind (r secs)
+            (timed (wrap-tls-server raw :certificate (cert-path "server.crt")
+                                        :key (cert-path "server.key")
+                                        :handshake-timeout 0.5))
+          (ok (typep r 'io-timeout) (format nil "~a" r))
+          (ok (<= 0.4 secs (+ 0.5 *slack*)) (format nil "~,3f s" secs))
+          (ng (open-stream-p raw) "a failed handshake closes RAW"))))))

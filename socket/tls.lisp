@@ -574,31 +574,47 @@ IO-ERROR signals TLS-HANDSHAKE-ERROR; any failure closes RAW."
       (unless ok
         (close raw :abort t)))))
 
+(defun wrap-tls-server (raw &key certificate key password
+                              (cipher-list cl+ssl:*default-cipher-list*)
+                              (handshake-timeout 10) (strict-eof *tls-strict-eof*))
+  "Make the server side of a TLS handshake on RAW, a DEADLINE-STREAM already
+connected (SOCKET-ACCEPT, WRAP-SOCKET, or after plain text for STARTTLS), with
+CERTIFICATE, KEY and PASSWORD (cl+ssl's MAKE-SSL-SERVER-STREAM; bind
+CL+SSL:WITH-GLOBAL-CONTEXT around the call for a context of your own).
+→ a TLS-STREAM over RAW. HANDSHAKE-TIMEOUT (seconds, or NIL for none) and
+*IO-DEADLINE* bound the handshake: past them IO-TIMEOUT with EXTEND-DEADLINE
+(operation :WAIT) on a descriptor; where the connection has none (Lisps other
+than SBCL, named pipes) the handshake runs through WITH-TLS-IO and the timeout
+is the connection's IO-READ-TIMEOUT or IO-WRITE-TIMEOUT, with no restart. A
+failed handshake signals TLS-HANDSHAKE-ERROR (an IO-SOCKET-ERROR, the cl+ssl
+condition as its cause). Any failure after the argument checks closes RAW.
+STRICT-EOF: as WRAP-TLS."
+  (check-type raw deadline-stream)
+  (check-type handshake-timeout (or null (real 0)))
+  (%tls-handshake raw #'cl+ssl:make-ssl-server-stream
+                  (list :certificate certificate :key key :password password
+                        :cipher-list cipher-list)
+                  handshake-timeout strict-eof))
+
 (defun tls-accept (listener &key certificate key password
                               (cipher-list cl+ssl:*default-cipher-list*)
                               timeout (handshake-timeout 10)
                               read-timeout write-timeout (nodelay t)
                               (strict-eof *tls-strict-eof*))
   "Take one connection from LISTENER (SOCKET-ACCEPT with TIMEOUT, READ-TIMEOUT,
-WRITE-TIMEOUT, NODELAY) and make the server side of a TLS handshake on it with
-CERTIFICATE, KEY and PASSWORD (cl+ssl's MAKE-SSL-SERVER-STREAM; bind
-CL+SSL:WITH-GLOBAL-CONTEXT around the call for a context of your own).
-→ a TLS-STREAM, or NIL once the listener is closed. HANDSHAKE-TIMEOUT (seconds,
-or NIL for none) and *IO-DEADLINE* bound the handshake: past them IO-TIMEOUT
-with EXTEND-DEADLINE (operation :WAIT) on a descriptor; where the connection
-has none (Lisps other than SBCL, named pipes) the handshake runs through
-WITH-TLS-IO and the timeout is the connection's IO-READ-TIMEOUT or
-IO-WRITE-TIMEOUT, with no restart. A failed handshake closes the connection
-and signals TLS-HANDSHAKE-ERROR (an IO-SOCKET-ERROR, the cl+ssl condition as
-its cause); the listener stays open. STRICT-EOF: as WRAP-TLS."
+WRITE-TIMEOUT, NODELAY) and make the server side of a TLS handshake on it
+(WRAP-TLS-SERVER with the rest). → a TLS-STREAM, or NIL once the listener is
+closed. A failed handshake closes the connection; the listener stays open.
+A slow client holds up the caller for HANDSHAKE-TIMEOUT: a server for many
+clients calls SOCKET-ACCEPT, then WRAP-TLS-SERVER in the connection's thread."
   (check-type handshake-timeout (or null (real 0)))
   (let ((raw (socket-accept listener :timeout timeout :read-timeout read-timeout
                                      :write-timeout write-timeout :nodelay nodelay)))
     (when raw
-      (%tls-handshake raw #'cl+ssl:make-ssl-server-stream
-                      (list :certificate certificate :key key :password password
-                            :cipher-list cipher-list)
-                      handshake-timeout strict-eof))))
+      (wrap-tls-server raw :certificate certificate :key key :password password
+                           :cipher-list cipher-list
+                           :handshake-timeout handshake-timeout
+                           :strict-eof strict-eof))))
 
 (defun %supplied-options (&rest triples)
   "TRIPLES: keyword, value, supplied-p, ... → a plist of the supplied ones, in order."
