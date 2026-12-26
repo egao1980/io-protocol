@@ -165,10 +165,12 @@ send buffer is not full, so a single 16 MB write can succeed there.
         (ok (< secs (+ 0.5 *slack* 3)) (format nil "~,3f s" secs))))))
 
 (deftest close-on-deaf-peer-is-bounded
+  ;; 10000 octets, buffered and unsent. After a write that timed out the kernel may still
+  ;; have room for less than SO_SNDLOWAT (2048 on macOS), so a smaller rest can go out.
   (with-peer (port) #'deaf-peer
     (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5 :write-timeout 0.5)))
       (fill-until-timeout s)
-      (write-sequence (octets 1000) s)  ; buffered, unsent
+      (write-sequence (octets 10000) s)
       (multiple-value-bind (r secs) (timed (close s))
         (ok (typep r 'io-close-timeout) (format nil "~a" r))
         (ok (< secs (+ 0.5 *slack*)) (format nil "~,3f s" secs))
@@ -176,7 +178,7 @@ send buffer is not full, so a single 16 MB write can succeed there.
   (with-peer (port) #'deaf-peer
     (let ((s (socket-connect "127.0.0.1" port :connect-timeout 5 :write-timeout 0.5)))
       (fill-until-timeout s)
-      (write-sequence (octets 1000) s)
+      (write-sequence (octets 10000) s)
       (multiple-value-bind (r secs) (timed (close s :abort t))
         (ok (eq t r))
         (ok (< secs 0.5) (format nil "abort: ~,3f s" secs))

@@ -86,6 +86,31 @@
                     (incf got n)))
          (- (now) start))))))
 
+(defun sink-server (bytes)
+  "Read BYTES octets, then answer with one."
+  (lambda (s)
+    (let ((buf (make-array 65536 :element-type '(unsigned-byte 8))))
+      (loop with left = bytes
+            while (plusp left)
+            do (let ((n (read-sequence buf s :end (min left 65536))))
+                 (when (zerop n) (error "short upload: ~d left" left))
+                 (decf left n)))
+      (write-byte 1 s)
+      (finish-output s))))
+
+(defun upload (kind mb)
+  "Write MB MiB, 64 KiB a call, and wait until the server has them all."
+  (let ((bytes (* mb 1024 1024)))
+    (call-with-server
+     (sink-server bytes) kind
+     (lambda (s)
+       (let ((buf (make-array 65536 :element-type '(unsigned-byte 8) :initial-element 200))
+             (start (now)))
+         (loop repeat (/ bytes 65536) do (write-sequence buf s))
+         (finish-output s)
+         (read-byte s)
+         (- (now) start))))))
+
 (defun bytewise (kind mb)
   "Read MB MiB with READ-BYTE: the per-call cost of the stream itself."
   (let ((bytes (* mb 1024 1024)))
@@ -116,4 +141,6 @@
           :bytewise (row (format nil "bytewise: ~d MiB via READ-BYTE" bytewise-mb)
                          (lambda (k) (bytewise k bytewise-mb)) "MiB/s" bytewise-mb)
           :bulk (row (format nil "bulk: ~d MiB, 64 KiB READ-SEQUENCE" bulk-mb)
-                     (lambda (k) (bulk k bulk-mb)) "MiB/s" bulk-mb))))
+                     (lambda (k) (bulk k bulk-mb)) "MiB/s" bulk-mb)
+          :upload (row (format nil "upload: ~d MiB, 64 KiB WRITE-SEQUENCE" bulk-mb)
+                       (lambda (k) (upload k bulk-mb)) "MiB/s" bulk-mb))))

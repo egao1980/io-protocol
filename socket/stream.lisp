@@ -62,6 +62,10 @@ for TLS and bound the handshake with WITH-IO-DEADLINE.")
    (wake :initarg :wake :initform nil)
    ;; Windows named pipe (pipe.lisp): a %PIPE-IO, or NIL for a socket
    (pipe :initarg :pipe :initform nil)
+   ;; ABCL: a (ByteBuffer . octet vector over it) for each direction, made on
+   ;; first use (%NIO-BUFFER)
+   #+abcl (nio-in :initform nil)
+   #+abcl (nio-out :initform nil)
    ;; (count): threads now inside a wait on FD; CLOSE lets them leave before
    ;; it frees the descriptor
    (waiters :initform (atomic-protocol:make-atomic-integer))))
@@ -493,7 +497,7 @@ nothing buffered."
       #+abcl
       (when (%java-channel-p (usocket:socket sock))
         (loop while (< iend +buffer-size+)
-              do (let ((n (%channel-read (usocket:socket sock) ibuf iend +buffer-size+)))
+              do (let ((n (%channel-read s ibuf iend +buffer-size+)))
                    (cond ((null n) (return))
                          ((zerop n) (return-from %pull-available
                                       (if (plusp iend) iend nil)))
