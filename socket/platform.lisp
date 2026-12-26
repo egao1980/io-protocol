@@ -225,6 +225,8 @@ foreign call does not do. Elsewhere ioctl FIONREAD (Linux SIOCINQ #x541B, BSD
     (sb-alien:define-alien-routine ("ioctlsocket" %ws-ioctlsocket) sb-alien:int
       (s (sb-alien:unsigned 64)) (cmd (sb-alien:signed 32))
       (argp sb-sys:system-area-pointer))
+    (sb-alien:define-alien-routine ("SetHandleInformation" %set-handle-information) (sb-alien:signed 32)
+      (handle (sb-alien:unsigned 64)) (mask (sb-alien:unsigned 32)) (flags (sb-alien:unsigned 32)))
     (sb-alien:define-alien-routine ("WSAGetLastError" %wsa-last-error) sb-alien:int)
 
     (declaim (inline %retry-wsa-p))
@@ -336,7 +338,10 @@ or NIL, is watched for reading as well: a datagram on it ends the wait
           (%ws-setsockopt fd +sol-socket+ +so-linger+ (sb-sys:vector-sap v) 4))))
 
     (defun %prepare-fd (fd)
-      (declare (ignore fd))
+      "io-protocol#101: SOCKETs are inheritable handles, and a child process gets a
+copy of each: the port stays bound, and the peer sees no close, while it lives.
+Clear HANDLE_FLAG_INHERIT (1)."
+      (%set-handle-information fd 1 0)
       nil)
     (defun %make-wake ()
       "A loopback UDP socket (an SB-BSD-SOCKETS socket) that a wait watches next

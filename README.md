@@ -90,7 +90,7 @@ Each accepted stream knows its client: `deadline-stream-peer-host` / `deadline-s
 
 | API | |
 |-----|--|
-| `socket-listen host port &key (backlog 128) (reuse-address t)` | → `socket-listener`. HOST is an IPv4 or IPv6 address or a name. A failure signals `io-socket-error` (`io-socket-error-cause` holds the underlying condition). On Windows REUSE-ADDRESS is ignored (SO_REUSEADDR there lets another socket take a bound port). |
+| `socket-listen host port &key (backlog 128) (reuse-address t)` | → `socket-listener`. HOST is an IPv4 or IPv6 address or a name. A failure signals `io-socket-error` (`io-socket-error-cause` holds the underlying condition). On Windows REUSE-ADDRESS is ignored (SO_REUSEADDR there lets another socket take a bound port), and TCP sockets are not inherited by child processes *(0.16.1; before, a child kept the port bound)*. |
 | `socket-accept listener &key timeout read-timeout write-timeout (nodelay t)` | → a `deadline-stream`, or NIL once the listener is closed. TIMEOUT and `*io-deadline*` bound the wait: `io-accept-timeout` (operation `:accept`) with `extend-deadline`. |
 | `close-listener listener` | From any thread. Every waiting `socket-accept` returns NIL within milliseconds; later ones return NIL at once. Accepted streams stay open. Idempotent. |
 | `with-listener (var host port &rest keys) &body` | `socket-listen`, then `close-listener` on exit. |
