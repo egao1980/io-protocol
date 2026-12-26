@@ -196,26 +196,35 @@ a connection to accept. → true when it has."
 
 #+abcl
 (progn
-  (defun %channel-read (channel buf start end)
+  (defun %nio-buffer (s slot)
+    "S's 64 KiB ByteBuffer in SLOT, cleared, and the octet vector that shares its
+memory (ABCL's MAKE-ARRAY :NIO-BUFFER): REPLACE on the vector copies in bulk (#99)."
+    (destructuring-bind (buffer . view)
+        (or (slot-value s slot)
+            (setf (slot-value s slot)
+                  (let ((b (java:jstatic "allocate" "java.nio.ByteBuffer" +buffer-size+)))
+                    (cons b (make-array +buffer-size+ :element-type '(unsigned-byte 8)
+                                                      :nio-buffer b)))))
+      (java:jcall "clear" buffer)
+      (values buffer view)))
+  (defun %channel-read (s buf start end)
     "One non-blocking read. → a count, 0 at end of file, NIL when nothing is there."
     (declare (type octets buf))
-    (let* ((n (min (- end start) 65536))
-           (bb (java:jstatic "allocate" "java.nio.ByteBuffer" n))
-           (got (java:jcall "read" channel bb)))
-      (cond ((minusp got) 0)
-            ((zerop got) nil)
-            (t (let ((a (java:jcall "array" bb)))
-                 (dotimes (i got got)
-                   (setf (aref buf (+ start i)) (logand 255 (java:jarray-ref a i)))))))))
+    (multiple-value-bind (buffer view) (%nio-buffer s 'nio-in)
+      (java:jcall "limit" buffer (min (- end start) +buffer-size+))
+      (let ((got (java:jcall "read" (usocket:socket (deadline-stream-socket s)) buffer)))
+        (cond ((minusp got) 0)
+              ((zerop got) nil)
+              (t (replace buf view :start1 start :end2 got)
+                 got)))))
 
-  (defun %channel-write (channel buf start end)
+  (defun %channel-write (s buf start end)
     "One non-blocking write. → the count (0 when the kernel buffer is full)."
-    (let* ((n (min (- end start) 65536))
-           (a (java:jnew-array "byte" n)))
-      (dotimes (i n)
-        (let ((b (aref buf (+ start i))))
-          (setf (java:jarray-ref a i) (java:jcoerce (if (> b 127) (- b 256) b) "byte"))))
-      (java:jcall "write" channel (java:jstatic "wrap" "java.nio.ByteBuffer" a)))))
+    (multiple-value-bind (buffer view) (%nio-buffer s 'nio-out)
+      (let ((n (min (- end start) +buffer-size+)))
+        (java:jcall "limit" buffer n)
+        (replace view buf :start2 start :end2 (+ start n))
+        (java:jcall "write" (usocket:socket (deadline-stream-socket s)) buffer)))))
 
 #+abcl
 (progn
@@ -227,7 +236,7 @@ a connection to accept. → true when it has."
       (loop
         (when (slot-value s 'shut)
           (return (if (= op +op-read+) 0 (%check-not-shut s))))
-        (let ((n (handler-case (funcall io ch buf start end)
+        (let ((n (handler-case (funcall io s buf start end)
                    (error (e)
                      (if (slot-value s 'shut)
                          (return (if (= op +op-read+) 0 (%check-not-shut s)))
