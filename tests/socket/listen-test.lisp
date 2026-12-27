@@ -59,6 +59,14 @@ length, 4 or 16."
       (round-trip "::1" 16)
       (skip "no IPv6 loopback on this host")))
 
+(deftest listen-binds-the-address-asked-for
+  ;; #107: CCL took ::1 for localhost, ABCL :: for 0.0.0.0
+  (loop for (host . address) in `(("127.0.0.1" . #(127 0 0 1))
+                                  ("0.0.0.0" . #(0 0 0 0))
+                                  ("localhost" . ,(first (usocket:get-hosts-by-name "localhost"))))
+        do (with-test-listener (l host)
+             (ok (equalp address (socket-listener-host l)) host))))
+
 (deftest accept-times-out
   (with-test-listener (l "127.0.0.1")
     (multiple-value-bind (r secs) (timed (socket-accept l :timeout 0.5))

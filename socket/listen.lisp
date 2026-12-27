@@ -87,60 +87,60 @@ Unix-domain listener (SOCKET-LISTENER-PATH)."
 
 (defun socket-listen (host port &key (backlog 128) (reuse-address t))
   "Listen for TCP connections on HOST:PORT. → a SOCKET-LISTENER. HOST is an
-address or name (\"127.0.0.1\", \"::1\", \"0.0.0.0\", \"localhost\"); PORT 0
-picks a free port (SOCKET-LISTENER-PORT). REUSE-ADDRESS sets SO_REUSEADDR.
+address or name (\"127.0.0.1\", \"::1\", \"0.0.0.0\", \"localhost\"); a name is
+the first of its addresses, and an IPv4 address takes IPv4 connections only.
+PORT 0 picks a free port (SOCKET-LISTENER-PORT). REUSE-ADDRESS sets SO_REUSEADDR.
 A failure (port in use, unknown host) signals IO-SOCKET-ERROR, with the underlying
 condition as IO-SOCKET-ERROR-CAUSE. On Windows REUSE-ADDRESS is ignored:
 SO_REUSEADDR there lets another socket take a bound port."
   (declare (ignorable reuse-address))
   (check-type port (integer 0 65535))
   (check-type backlog (integer 1))
-  (flet ((fail (e &optional code)
-           (error 'io-socket-error
-                  :code code :cause e
-                  :message (format nil "listen on ~a:~a failed: ~a" (%address-text host) port e))))
-    #+sbcl
-    (let* ((address (first (%resolve host)))
-           (sock (make-instance (if (= 16 (length address))
-                                    'sb-bsd-sockets:inet6-socket
-                                    'sb-bsd-sockets:inet-socket)
-                                :type :stream :protocol :tcp))
-           (ok nil))
-      (unwind-protect
-           (handler-case
-               (progn
-                 #-win32
-                 (setf (sb-bsd-sockets:sockopt-reuse-address sock) reuse-address)
-                 (sb-bsd-sockets:socket-bind sock address port)
-                 (sb-bsd-sockets:socket-listen sock backlog)
-                 (setf (sb-bsd-sockets:non-blocking-mode sock) t)
-                 (%prepare-fd (sb-bsd-sockets:socket-file-descriptor sock))
-                 (prog1 (make-instance 'socket-listener
-                                       :socket (usocket:make-stream-server-socket
-                                                sock :element-type '(unsigned-byte 8))
-                                       :fd (sb-bsd-sockets:socket-file-descriptor sock)
-                                       :wake (%make-wake))
-                   (setf ok t)))
-             (sb-bsd-sockets:socket-error (e)
-               (fail e (%socket-errno e))))
-        (unless ok
-          (sb-bsd-sockets:socket-close sock))))
-    #+ecl
-    (let ((address (first (%resolve host))))
-      (when (= 16 (length address))    ; io-protocol#41
-        (error 'io-protocol:io-unimplemented :message "io-socket IPv6 listen on ECL")))
-    #-(or sbcl ecl)
-    ;; A bad literal or an unknown name: IO-SOCKET-ERROR here, as on SBCL
-    ;; (CCL's own lookup error is not a usocket condition, io-protocol#48).
-    (%resolve host)
-    #-sbcl
-    (let ((server (handler-case
-                      (usocket:socket-listen host port :backlog backlog
-                                                       :reuse-address reuse-address
-                                                       :element-type '(unsigned-byte 8))
-                    ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))
+  (let ((address (first (%resolve host))))
+    (flet ((fail (e &optional code)
+             (error 'io-socket-error
+                    :code code :cause e
+                    :message (format nil "listen on ~a:~a failed: ~a" (%address-text host) port e))))
+      #+sbcl
+      (let ((sock (make-instance (if (= 16 (length address))
+                                     'sb-bsd-sockets:inet6-socket
+                                     'sb-bsd-sockets:inet-socket)
+                                 :type :stream :protocol :tcp))
+            (ok nil))
+        (unwind-protect
+             (handler-case
+                 (progn
+                   #-win32
+                   (setf (sb-bsd-sockets:sockopt-reuse-address sock) reuse-address)
+                   (sb-bsd-sockets:socket-bind sock address port)
+                   (sb-bsd-sockets:socket-listen sock backlog)
+                   (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+                   (%prepare-fd (sb-bsd-sockets:socket-file-descriptor sock))
+                   (prog1 (make-instance 'socket-listener
+                                         :socket (usocket:make-stream-server-socket
+                                                  sock :element-type '(unsigned-byte 8))
+                                         :fd (sb-bsd-sockets:socket-file-descriptor sock)
+                                         :wake (%make-wake))
+                     (setf ok t)))
+               (sb-bsd-sockets:socket-error (e)
+                 (fail e (%socket-errno e))))
+          (unless ok
+            (sb-bsd-sockets:socket-close sock))))
+      #+ecl
+      (when (= 16 (length address))     ; io-protocol#41
+        (error 'io-protocol:io-unimplemented :message "io-socket IPv6 listen on ECL"))
+      #+abcl
       (make-instance 'socket-listener
-                     :socket #+abcl (%abcl-channel-server server) #-abcl server))))
+                     :socket (handler-case (%abcl-listen address port backlog reuse-address)
+                               (java:java-exception (e) (fail e))))
+      #-(or sbcl abcl)
+      (make-instance 'socket-listener
+                     :socket (handler-case
+                                 (usocket:socket-listen address port
+                                                        :backlog backlog
+                                                        :reuse-address reuse-address
+                                                        :element-type '(unsigned-byte 8))
+                               ((or usocket:socket-error usocket:ns-error) (e) (fail e)))))))
 
 ;;; --- one accept attempt -----------------------------------------------------------
 
