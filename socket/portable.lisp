@@ -276,14 +276,28 @@ memory (ABCL's MAKE-ARRAY :NIO-BUFFER): REPLACE on the vector copies in bulk (#9
                        (make-instance 'usocket:stream-usocket :socket ch :stream nil))
                 usock)))))
 
-  (defun %abcl-channel-server (usock)
-    (let* ((impl (usocket:socket usock))
-           (ch (and (java:jinstance-of-p impl "java.net.ServerSocket")
-                    (java:jcall "getChannel" impl))))
-      (if ch
-          (progn (java:jcall "configureBlocking" ch java:+false+)
-                 (usocket:make-stream-server-socket ch :element-type '(unsigned-byte 8)))
-          usock)))
+  (defun %abcl-listen (address port backlog reuse-address)
+    "A non-blocking server channel in ADDRESS's own family: usocket opens an IPv6
+one, which takes connections of both families for 0.0.0.0 (#107). → a usocket."
+    (let ((ch (java:jstatic "open" "java.nio.channels.ServerSocketChannel"
+                            (java:jfield "java.net.StandardProtocolFamily"
+                                         (if (= 16 (length address)) "INET6" "INET"))))
+          (ok nil))
+      (unwind-protect
+           (progn
+             (java:jcall "setOption" ch
+                         (java:jfield "java.net.StandardSocketOptions" "SO_REUSEADDR")
+                         (if reuse-address java:+true+ java:+false+))
+             (java:jcall "bind" ch
+                         (java:jnew "java.net.InetSocketAddress"
+                                    (java:jstatic "getByName" "java.net.InetAddress"
+                                                  (usocket:host-to-hostname address))
+                                    port)
+                         backlog)
+             (java:jcall "configureBlocking" ch java:+false+)
+             (prog1 (usocket:make-stream-server-socket ch :element-type '(unsigned-byte 8))
+               (setf ok t)))
+        (unless ok (java:jcall "close" ch)))))
 
   (defun %abcl-channel-local (ch)
     "→ (values address-octets port) of CH's local InetSocketAddress."
