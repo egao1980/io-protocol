@@ -297,6 +297,8 @@ shut down), or :TIMEOUT."
     (return-from %write-some (%channel-write-some s buf start end deadline)))
   #+ecl
   (return-from %write-some (%ecl-io-some s buf start end deadline t))
+  #+(and ccl (not windows))
+  (return-from %write-some (%ccl-write-some s buf start end deadline))
   #-sbcl
   (let ((us (usocket:socket-stream (deadline-stream-socket s)))
         (left (and deadline (%ticks->seconds (- deadline (%now))))))

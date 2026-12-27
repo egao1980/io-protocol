@@ -164,6 +164,38 @@ send buffer is not full, so a single 16 MB write can succeed there.
         (ok (eq :write (io-timeout-operation r)))
         (ok (< secs (+ 0.5 *slack* 3)) (format nil "~,3f s" secs))))))
 
+(deftest a-write-goes-on-where-it-timed-out
+  ;; #109: the peer reads nothing for a while; each timeout is extended.  CCL
+  ;; sent the piece in progress again.
+  (let* ((size (* 32 1024 1024)) ; more than Linux buffers on loopback
+         (sent (let ((v (octets size)))
+                 (dotimes (i size v) (setf (aref v i) (mod i 251)))))
+         (timeouts 0)
+         (got nil))
+    (with-listener (l "127.0.0.1" 0)
+      (let ((reader (stack-concurrency:make-thread
+                     (lambda ()
+                       (let ((s (socket-accept l :timeout 10 :read-timeout 10))
+                             (in (octets (* 2 size))))
+                         (unwind-protect
+                              (progn (sleep 1)
+                                (setf got (subseq in 0 (read-sequence in s))))
+                           (close s :abort t))))
+                     :name "late reader")))
+        (with-stream (s (socket-listener-port l) :write-timeout 0.2)
+          (handler-bind ((io-write-timeout
+                           (lambda (c)
+                             (when (< (incf timeouts) 50)
+                               (extend-deadline 0.2 c)))))
+            (loop with step = (* 4 1024 1024) ; Windows takes one send whole
+                  for start from 0 below size by step
+                  do (write-sequence sent s :start start :end (+ start step)))
+            (finish-output s)))
+        (stack-concurrency:join-thread reader)))
+    (ok (plusp timeouts) (format nil "~d timeouts" timeouts))
+    (ok (eql size (length got)) (format nil "~d octets of ~d" (length got) size))
+    (ok (equalp sent got) "each octet once, in order")))
+
 (deftest close-on-deaf-peer-is-bounded
   ;; 10000 octets, buffered and unsent. After a write that timed out the kernel may still
   ;; have room for less than SO_SNDLOWAT (2048 on macOS), so a smaller rest can go out.
