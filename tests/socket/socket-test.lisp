@@ -167,7 +167,7 @@ send buffer is not full, so a single 16 MB write can succeed there.
 (deftest a-write-goes-on-where-it-timed-out
   ;; #109: the peer reads nothing for a while; each timeout is extended.  CCL
   ;; sent the piece in progress again.
-  (let* ((size (* 8 1024 1024))
+  (let* ((size (* 32 1024 1024)) ; more than Linux buffers on loopback
          (sent (let ((v (octets size)))
                  (dotimes (i size v) (setf (aref v i) (mod i 251)))))
          (timeouts 0)
@@ -187,7 +187,9 @@ send buffer is not full, so a single 16 MB write can succeed there.
                            (lambda (c)
                              (when (< (incf timeouts) 50)
                                (extend-deadline 0.2 c)))))
-            (write-sequence sent s)
+            (loop with step = (* 4 1024 1024) ; Windows takes one send whole
+                  for start from 0 below size by step
+                  do (write-sequence sent s :start start :end (+ start step)))
             (finish-output s)))
         (stack-concurrency:join-thread reader)))
     (ok (plusp timeouts) (format nil "~d timeouts" timeouts))
