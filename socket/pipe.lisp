@@ -289,6 +289,7 @@ Win32 error code."
       (let ((end (%idle-end timeout)))
         (loop
           (when closed (return nil))
+          (%check-io-cancel)
           (let ((osap (%pipe-op-reset accept-op)))
             (multiple-value-bind (ok err) (%win-call (%connect-named-pipe pending osap))
               (let ((connected
@@ -296,7 +297,7 @@ Win32 error code."
                             ((= err +error-pipe-connected+) t)
                             ((/= err +error-io-pending+) (%pipe-error "ConnectNamedPipe" path err))
                             (t
-                             (let ((stop (%earliest end *io-deadline*)))
+                             (let ((stop (%wait-end end)))
                                (multiple-value-bind (n why)
                                    (%counting-wait (l)
                                      (%wait-op pending accept-op (slot-value l 'wake-event) stop))

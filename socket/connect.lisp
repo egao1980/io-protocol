@@ -234,6 +234,7 @@ connect (IO-CONNECT-TIMEOUT); READ-TIMEOUT and WRITE-TIMEOUT are idle windows
 for later I/O. All three are seconds or NIL (no bound), and *IO-DEADLINE*
 bounds every wait. NODELAY disables Nagle's algorithm."
   (check-type connect-timeout (or null (real 0)))
+  (%check-io-cancel)
   (let ((start (%now))
         (stream
           #+sbcl
@@ -245,9 +246,10 @@ bounds every wait. NODELAY disables Nagle's algorithm."
             (loop
               (with-time-left (left end nil 'io-connect-timeout connect-timeout)
                 (handler-case
-                    (let ((us #+ecl (%ecl-connect-host host port left nodelay)
-                              #+ccl (%ccl-connect-host host port left nodelay)
-                              #-(or ecl ccl) (%generic-connect-host host port left nodelay)))
+                    (let* ((left (%seconds-left end)) ; all of it: one blocking connect, no slice
+                           (us #+ecl (%ecl-connect-host host port left nodelay)
+                               #+ccl (%ccl-connect-host host port left nodelay)
+                               #-(or ecl ccl) (%generic-connect-host host port left nodelay)))
                       (if us
                           (return (wrap-socket us :read-timeout read-timeout
                                                   :write-timeout write-timeout))

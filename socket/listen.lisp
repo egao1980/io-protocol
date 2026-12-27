@@ -206,6 +206,7 @@ interrupted, or the peer gave up before we took it)."
         (nodelay (and nodelay (not (typep listener 'unix-listener)))))
     (declare (ignorable nodelay))
     (loop
+      (%check-io-cancel)
       (when (slot-value listener 'closed)
         (return nil))
       #+sbcl

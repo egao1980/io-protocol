@@ -103,15 +103,18 @@ a DEADLINE-STREAM or has no IP peer."
 (defun %idle-end (seconds)
   (and seconds (+ (%now) (%seconds->ticks seconds))))
 
-(defvar *tls-timeout*) ; bound only by WITH-TLS-IO in io-socket/tls
+; bound only by WITH-TLS-IO in io-socket/tls
 
 (defun %timed-out (stream class idle-seconds idle-end)
   "Signal CLASS for a wait that ended at IDLE-END or *IO-DEADLINE*, with an
 EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
+  (%check-io-cancel)
+  (when (%slice-ended-p idle-end)
+    (return-from %timed-out idle-end))
   (let ((by-deadline (and *io-deadline*
                           (or (null idle-end) (<= *io-deadline* idle-end)))))
     (with-extend-deadline-restart ((seconds)
-                                   (when (boundp '*tls-timeout*) (setf *tls-timeout* nil))
+                                   (when (boundp '*tls-interrupt*) (setf *tls-interrupt* nil))
                                    (when by-deadline
                                      (%extend-io-deadline seconds))
                                    (and idle-end
@@ -120,19 +123,24 @@ EXTEND-DEADLINE restart. Returns the idle end to keep waiting for."
              (timeout (make-condition class :stream stream :seconds seconds)))
         (stack-log:debug "io-socket timeout" :condition class :seconds seconds
                                              :deadline (and by-deadline t) :peer (%log-peer stream))
-        (when (boundp '*tls-timeout*) (setf *tls-timeout* timeout))
+        (when (boundp '*tls-interrupt*) (setf *tls-interrupt* timeout))
         (error timeout)))))
 
 (defmacro with-time-left ((left end stream class timeout) &body wait)
   "One step of a bounded wait (io-protocol#64). LEFT: seconds to the earlier
-of END (a place: the idle end) and *IO-DEADLINE*, NIL for no limit. None left:
-signal CLASS through %TIMED-OUT, store the idle end its EXTEND-DEADLINE
-restart gives in END, → NIL. Else run WAIT."
-  `(let ((,left (%seconds-left ,end)))
-     (if (and ,left (<= ,left 0))
-         (progn (setf ,end (%timed-out ,stream ,class ,timeout ,end))
-           nil)
-         (progn ,@wait))))
+of END (a place: the idle end) and *IO-DEADLINE*, NIL for no limit; with a
+cancel token in force at most one slice, so WAIT must be one step of a loop.
+None left: signal CLASS through %TIMED-OUT, store the idle end its
+EXTEND-DEADLINE restart gives in END, → NIL. Else run WAIT. A canceled token's
+reason is signalled first."
+  `(progn
+     (%check-io-cancel)
+     (let ((,left (%seconds-left ,end)))
+       (if (and ,left (<= ,left 0))
+           (progn (setf ,end (%timed-out ,stream ,class ,timeout ,end))
+             nil)
+           (let ((,left (if *io-cancel-tokens* (min (or ,left +cancel-slice+) +cancel-slice+) ,left)))
+             ,@wait)))))
 
 (defmacro returning-when-closed ((closed value) &body body)
   "Run BODY. An ERROR it signals while the form CLOSED is true (our own close or
@@ -321,7 +329,8 @@ and *IO-DEADLINE*. → the count, 0 at EOF."
   (let* ((timeout (deadline-stream-read-timeout s))
          (idle-end (%idle-end timeout)))
     (loop
-      (let ((r (%read-some s buf start end (%earliest idle-end *io-deadline*))))
+      (%check-io-cancel)
+      (let ((r (%read-some s buf start end (%wait-end idle-end))))
         (if (eq r :timeout)
             (setf idle-end (%timed-out s 'io-read-timeout timeout idle-end))
             (return r))))))
@@ -341,7 +350,8 @@ Each send restarts the write timeout's idle window."
   (let* ((timeout (deadline-stream-write-timeout s))
          (idle-end (%idle-end timeout)))
     (loop while (< start end)
-          do (let ((r (%write-some s buf start end (%earliest idle-end *io-deadline*))))
+          do (%check-io-cancel)
+             (let ((r (%write-some s buf start end (%wait-end idle-end))))
                (if (eq r :timeout)
                    (setf idle-end (%timed-out s class timeout idle-end))
                    (progn
@@ -576,37 +586,51 @@ DEADLINE-STREAM-PEER-HOST is NIL. Still answers after CLOSE."
   (check-type stream deadline-stream)
   (slot-value stream 'peer-port))
 
+(defun %wait-readable (stream left)
+  "One wait of at most LEFT seconds (NIL: no limit). → true when STREAM is
+readable or shut down."
+  (with-slots (ipos iend fd wake shut) stream
+    #+(and sbcl win32)
+    (when (slot-value stream 'pipe)
+      ;; A pipe has no readiness wait: read into the (empty) buffer.
+      (return-from %wait-readable
+        (let ((n (%read-some stream (slot-value stream 'ibuf) 0 +buffer-size+
+                             (%idle-end left))))
+          (cond ((eq n :timeout) shut)
+                (t (setf ipos 0 iend n) t)))))
+    (or (returning-when-closed (shut t)
+          #+sbcl
+          (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
+          #+ccl
+          (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
+            (or (listen us)
+                (and (ccl::process-input-wait (ccl::stream-device us :input)
+                                              (and left (round (* 1000 left))))
+                     t)))
+          #-(or sbcl ccl)
+          (%wait-input (deadline-stream-socket stream) left))
+        shut)))
+
 (defun wait-readable (stream &key timeout)
   "Wait until STREAM has an octet (or EOF) to read, at most TIMEOUT seconds and
 never past *IO-DEADLINE*. → T when readable, NIL when the time ran out. Never
-signals a timeout. A DEADLINE-STREAM-SHUTDOWN or CLOSE from another thread ends
-the wait at once with T (the next read sees end of file)."
+signals a timeout; under WITH-IO-CANCEL a canceled token's reason is signalled.
+A DEADLINE-STREAM-SHUTDOWN or CLOSE from another thread ends the wait at once
+with T (the next read sees end of file)."
   (check-type stream deadline-stream)
-  (with-slots (ipos iend fd wake shut) stream
+  (with-slots (ipos iend shut) stream
     (or (< ipos iend)
         shut
-        (let* ((end (%earliest (%idle-end timeout) *io-deadline*))
-               (left (let ((l (%seconds-left end))) (and l (max 0d0 l)))))
+        (let ((end (%idle-end timeout)))
           (%check-open stream)
-          #+(and sbcl win32)
-          (when (slot-value stream 'pipe)
-            ;; A pipe has no readiness wait: read into the (empty) buffer.
-            (return-from wait-readable
-              (let ((n (%read-some stream (slot-value stream 'ibuf) 0 +buffer-size+ end)))
-                (cond ((eq n :timeout) (or shut nil))
-                      (t (setf ipos 0 iend n) t)))))
-          (or (returning-when-closed (shut t)
-                                     #+sbcl
-                                     (and (%counting-wait (stream) (%sys-wait fd :input left (%wake-fd wake))) t)
-                                     #+ccl
-                                     (let ((us (usocket:socket-stream (deadline-stream-socket stream))))
-                                       (or (listen us)
-                                           (and (ccl::process-input-wait (ccl::stream-device us :input)
-                                                                         (and left (round (* 1000 left))))
-                                                t)))
-                                     #-(or sbcl ccl)
-                                     (%wait-input (deadline-stream-socket stream) left))
-              shut)))))
+          (loop
+            (%check-io-cancel)
+            (let* ((stop (%wait-end end))
+                   (left (and stop (max 0d0 (%ticks->seconds (- stop (%now)))))))
+              (when (%wait-readable stream left)
+                (return t))
+              (unless (%slice-ended-p end)
+                (return nil))))))))
 
 (defun deadline-stream-shutdown (stream)
   "End STREAM's traffic from any thread, without freeing its descriptor:

@@ -92,6 +92,8 @@
    #:deadline-stream-peer-port
    #:wrap-tls-client
    #:tls-connect
-   #:wrap-tls-server))
+   #:wrap-tls-server
+   #:with-io-cancel
+   #:call-with-io-cancel))
 
 (in-package #:io-socket)

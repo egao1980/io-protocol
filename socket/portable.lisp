@@ -399,7 +399,7 @@ progress waits up to END and *IO-DEADLINE* (IO-CONNECT-TIMEOUT)."
       ;; HANDLER-BIND: an IO-CONNECT-TIMEOUT passes with its EXTEND-DEADLINE
       ;; restart; other errors end this try
       (handler-bind ((error (lambda (e)
-                              (unless (typep e 'io-protocol:io-error)
+                              (unless (or (typep e 'io-protocol:io-error) (%io-cancel-p e))
                                 (return-from try
                                   (if (%portable-local-again-p e)
                                       :again
