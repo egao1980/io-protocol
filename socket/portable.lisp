@@ -150,6 +150,68 @@ usocket:stream-usocket, or NIL when the time ran out."
         (unless ok
           (ignore-errors (sb-bsd-sockets:socket-close sock)))))))
 
+;;; --- CCL: output straight on the descriptor (io-protocol#109) ---------------
+
+#+(and ccl (not windows))
+(progn
+  (defconstant +ccl-send-flags+ #+linux #x4000 #-linux 0
+    "MSG_NOSIGNAL on Linux.")
+
+  (defconstant +ccl-output-slice+ 1
+    "Longest single poll, so a shutdown from another thread is seen.")
+
+  (defun %ccl-non-blocking (fd)
+    "Make FD non-blocking: macOS ignores MSG_DONTWAIT in send(2). CCL's own
+reads on FD wait on EAGAIN."
+    (let ((flag #+linux #x800 #-linux 4)) ; O_NONBLOCK
+      (unless (logtest flag (ccl::fd-get-flags fd))
+        (ccl::fd-set-flag fd flag))))
+  (defun %ccl-send (fd buf start end)
+    "One non-blocking send(2) on FD. → the count, or NIL when the kernel takes
+nothing now. A second value is errno for any other failure."
+    (declare (type octets buf) (type fixnum fd start end))
+    (multiple-value-bind (n errno)
+        (ccl:with-pointer-to-ivector (p buf)
+          (let ((n (ccl:external-call "send" :int fd :address (ccl:%inc-ptr p start)
+                                             :size_t (- end start)
+                                             :int +ccl-send-flags+ :ssize_t)))
+            (values n (if (minusp n) (- (ccl::%get-errno)) 0))))
+      (cond ((>= n 0) n)
+            ;; EAGAIN (Linux 11, macOS and the BSDs 35), EINTR
+            ((member errno '(#+linux 11 #-linux 35 4)) nil)
+            (t (values nil errno)))))
+
+  (defun %ccl-poll-output (fd seconds)
+    "Wait at most SECONDS for FD to take output, or for its end."
+    (ccl:%stack-block ((pfd 8))
+                      (setf (ccl:%get-signed-long pfd 0) fd
+                            (ccl:%get-signed-word pfd 4) 4 ; POLLOUT
+                            (ccl:%get-signed-word pfd 6) 0)
+                      (ccl:external-call "poll" :address pfd :unsigned-long 1
+                                                :int (max 1 (ceiling (* 1000 seconds))) :int)))
+
+  (defun %ccl-write-some (s buf start end deadline)
+    "%WRITE-SOME on CCL: its own stream does not say how much of a write that
+timed out has gone."
+    (let ((fd (or (ccl:socket-os-fd (usocket:socket (deadline-stream-socket s)))
+                  (error 'io-socket-error :stream s :message "write on a closed socket"))))
+      (%ccl-non-blocking fd)
+      (loop
+        (multiple-value-bind (n errno) (%ccl-send fd buf start end)
+          (when errno
+            (%check-not-shut s)
+            (error 'io-socket-error :stream s :code errno
+                                    :message (format nil "send failed: ~a"
+                                                     (ccl::%strerror errno))))
+          (when (and n (plusp n))
+            (return n)))
+        (let ((left (and deadline (%ticks->seconds (- deadline (%now))))))
+          (when (and left (<= left 0))
+            (return :timeout))
+          (%counting-wait (s)
+            (%ccl-poll-output fd (if left (min left +ccl-output-slice+) +ccl-output-slice+)))
+          (%check-not-shut s))))))
+
 ;;; --- waits ---------------------------------------------------------------------
 
 #+abcl
