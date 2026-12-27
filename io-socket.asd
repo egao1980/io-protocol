@@ -1,10 +1,11 @@
 (defsystem "io-socket"
-  :version "0.17.0"
+  :version "0.18.0"
   :description "Deadline-bounded binary socket streams for cl-stack: idle timeouts, absolute deadlines, io-protocol conditions"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "io-protocol" "0.3.0") (:version "ip-protocol" "0.2.1")
                (:version "atomic-protocol" "0.2.0")
+               (:version "event-protocol" "0.10.0")
                (:version "log-protocol" "0.1.4")
                (:version "usocket" "0.9.0.4") "trivial-gray-streams" "babel")
   :serial t
@@ -13,6 +14,7 @@
                (:file "internals")
                (:file "conditions")
                (:file "deadline")
+               (:file "cancel")
                (:file "platform")
                (:file "stream")
                (:file "connect")
@@ -51,7 +53,8 @@
                (:file "pipe-test")
                (:file "resolve-test")
                (:file "object-stream-test")
-               (:file "log-test"))
+               (:file "log-test")
+               (:file "cancel-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

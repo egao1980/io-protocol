@@ -465,6 +465,7 @@ closed socket or a refused peer signal IO-SOCKET-ERROR."
     (%check-datagram-size socket (length data))
     (loop
       (%udp-check-open socket)
+      (%check-io-cancel)
       (let ((n (%udp-send-once socket data address port)))
         (when n (return n)))
       (setf idle-end (%udp-wait socket :output idle-end 'io-write-timeout timeout)))))
@@ -516,6 +517,7 @@ thread while this one waits). The read timeout and *IO-DEADLINE* bound the wait
     (loop
       (when (slot-value socket 'closed)
         (return nil))
+      (%check-io-cancel)
       (multiple-value-bind (size host port) (%udp-receive-once socket rbuf)
         (when (slot-value socket 'closed)
           (return nil))

@@ -150,19 +150,8 @@ thread and one writer thread may use at the same time. Made by WRAP-TLS."))
     (format out "~:[open~;closed~] over ~a" (slot-value s 'closed)
             (slot-value s 'raw))))
 
-(defun wrap-tls (ssl-stream raw &key (strict-eof *tls-strict-eof*))
-  "Wrap SSL-STREAM, a cl+ssl stream just made over RAW with
-CL+SSL:MAKE-SSL-CLIENT-STREAM or MAKE-SSL-SERVER-STREAM (bound the handshake
-with WITH-IO-DEADLINE), in a TLS-STREAM. Make SSL-STREAM over
-(DEADLINE-STREAM-FD RAW) where RAW has a descriptor (SBCL sockets); where it
-has none (other Lisps, named pipes) over RAW itself, with :UNWRAP-STREAM-P NIL
-and inside WITH-TLS-IO. From then on use only the TLS-STREAM: it owns
-SSL-STREAM and RAW, and CLOSE closes both. RAW's read and write timeouts and
-*IO-DEADLINE* bound its waits.
-A peer that closes without close_notify reads as end of file
-(TLS-STREAM-RAGGED-EOF-P is then true), or signals TLS-RAGGED-EOF-ERROR when
-STRICT-EOF. Other SSL failures signal TLS-IO-ERROR."
-  (check-type raw deadline-stream)
+(defun %wrap-tls (ssl-stream raw strict-eof memory)
+  "WRAP-TLS. MEMORY: true when SSL-STREAM was made over RAW itself."
   (let ((handle (cl-stack-ssl:ssl-stream-handle ssl-stream)))
     (unless handle
       (error 'io-socket-error :stream raw :message "the TLS stream is closed"))
@@ -172,7 +161,7 @@ STRICT-EOF. Other SSL failures signal TLS-IO-ERROR."
                                               cl-stack-ssl:+ssl-mode-accept-moving-write-buffer+))
     (let ((s (make-instance 'tls-stream :raw raw :ssl ssl-stream :handle handle
                                         :strict-eof strict-eof)))
-      (unless (deadline-stream-fd raw)
+      (when memory
         ;; Memory transport. The handshake ran through cl+ssl's Lisp BIO on
         ;; RAW, which only works inside cl+ssl's own stream calls; from here
         ;; the SSL object reads and writes two memory BIOs (it frees the Lisp
@@ -188,6 +177,21 @@ STRICT-EOF. Other SSL failures signal TLS-IO-ERROR."
                 (slot-value s 'netout) (make-array +tls-net-buffer-size+
                                                    :element-type '(unsigned-byte 8)))))
       s)))
+
+(defun wrap-tls (ssl-stream raw &key (strict-eof *tls-strict-eof*))
+  "Wrap SSL-STREAM, a cl+ssl stream just made over RAW with
+CL+SSL:MAKE-SSL-CLIENT-STREAM or MAKE-SSL-SERVER-STREAM (bound the handshake
+with WITH-IO-DEADLINE), in a TLS-STREAM. Make SSL-STREAM over
+(DEADLINE-STREAM-FD RAW) where RAW has a descriptor (SBCL sockets); where it
+has none (other Lisps, named pipes) over RAW itself, with :UNWRAP-STREAM-P NIL
+and inside WITH-TLS-IO. From then on use only the TLS-STREAM: it owns
+SSL-STREAM and RAW, and CLOSE closes both. RAW's read and write timeouts and
+*IO-DEADLINE* bound its waits.
+A peer that closes without close_notify reads as end of file
+(TLS-STREAM-RAGGED-EOF-P is then true), or signals TLS-RAGGED-EOF-ERROR when
+STRICT-EOF. Other SSL failures signal TLS-IO-ERROR."
+  (check-type raw deadline-stream)
+  (%wrap-tls ssl-stream raw strict-eof (null (deadline-stream-fd raw))))
 
 (defun %tls-step (s fn buf start end)
   "One SSL call FN (CL-STACK-SSL:SSL-READ, SSL-WRITE or %SSL-CLOSE-NOTIFY) on
@@ -312,6 +316,7 @@ Memory transport: ciphertext a write leaves is sent by the caller
                                 (return-from %tls-transfer 0)))))
         (loop
           (when (slot-value raw 'shut) (stopped))
+          (%check-io-cancel)
           (multiple-value-bind (r unsent) (%tls-step s fn buf start end)
             (when (typep r 'condition)
               (setf r (%tls-signal-failure s r)))
@@ -322,7 +327,7 @@ Memory transport: ciphertext a write leaves is sent by the caller
               (:closed (stopped))
               (:want-read
                (if memory
-                   (when (eq :timeout (%tls-feed s reading (%earliest idle-end *io-deadline*)))
+                   (when (eq :timeout (%tls-feed s reading (%wait-end idle-end)))
                      (setf idle-end (%timed-out s class timeout idle-end)))
                    (wait-for-descriptor :input)))
               ;; a memory BIO takes every write
@@ -397,7 +402,7 @@ What a call that is unwound leaves is kept and sent by the next one."
                            n))))
                 (when (zerop n) (return))
                 (setf nstart 0 nend n)))
-            (let ((r (%write-some raw netout nstart nend (%earliest idle-end *io-deadline*))))
+            (let ((r (%write-some raw netout nstart nend (%wait-end idle-end))))
               (if (eq r :timeout)
                   (setf idle-end (%timed-out s class timeout idle-end))
                   (progn (incf nstart r)
@@ -541,32 +546,34 @@ ABORT (the flush would race that thread's writes)."
 (defun %tls-handshake (raw constructor options handshake-timeout strict-eof)
   "CONSTRUCTOR (CL+SSL:MAKE-SSL-SERVER-STREAM or MAKE-SSL-CLIENT-STREAM) with
 OPTIONS over RAW's transport: (DEADLINE-STREAM-FD RAW) where it has one, else
-RAW itself with :UNWRAP-STREAM-P NIL inside WITH-TLS-IO. HANDSHAKE-TIMEOUT and
-*IO-DEADLINE* bound it. → the TLS-STREAM (WRAP-TLS). A failure other than an
-IO-ERROR signals TLS-HANDSHAKE-ERROR; any failure closes RAW."
+RAW itself with :UNWRAP-STREAM-P NIL inside WITH-TLS-IO; so too with a cancel
+token in force, which cl+ssl's own waits on a descriptor would not see.
+HANDSHAKE-TIMEOUT and *IO-DEADLINE* bound it. → the TLS-STREAM (WRAP-TLS). A
+failure other than an IO-ERROR or a token's reason signals TLS-HANDSHAKE-ERROR;
+any failure closes RAW."
   (let ((ok nil)
-        (start (%now)))
+        (start (%now))
+        (fd (and (null *io-cancel-tokens*) (deadline-stream-fd raw))))
     (unwind-protect
          (flet ((handshake ()
                   (handler-bind ((error
                                    (lambda (e)
                                      ;; io-socket's own (timeouts) pass as they are
-                                     (unless (typep e 'io-error)
+                                     (unless (or (typep e 'io-error) (%io-cancel-p e))
                                        (stack-log:debug "io-socket tls handshake failed"
                                                         :peer (%log-peer raw)
                                                         :error (princ-to-string e))
                                        (error 'tls-handshake-error
                                               :stream raw :cause e
                                               :message "TLS handshake failed")))))
-                    (let ((fd (deadline-stream-fd raw)))
-                      (if fd
-                          (apply constructor fd options)
-                          (with-tls-io
-                            (apply constructor raw :unwrap-stream-p nil options)))))))
-           (prog1 (wrap-tls (if handshake-timeout
-                                (with-io-deadline (handshake-timeout) (handshake))
-                                (handshake))
-                            raw :strict-eof strict-eof)
+                    (if fd
+                        (apply constructor fd options)
+                        (with-tls-io
+                          (apply constructor raw :unwrap-stream-p nil options))))))
+           (prog1 (%wrap-tls (if handshake-timeout
+                                 (with-io-deadline (handshake-timeout) (handshake))
+                                 (handshake))
+                             raw strict-eof (null fd))
              (setf ok t)
              (stack-log:debug "io-socket tls handshake" :peer (%log-peer raw)
                                                         :seconds (%ticks->seconds (- (%now) start))

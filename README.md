@@ -40,7 +40,7 @@ Binary streams use the same printed text as UTF-8.
 
 ## io-socket: deadline-bounded socket streams
 
-System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.15.0`.
+System **`io-socket`** (nick **`stack-io-socket`**), same repo, own version. Depends on io-protocol, ip-protocol, atomic-protocol (0.2.0+, the waiter counts; 0.13.1), event-protocol (0.10.0+, cancel tokens; 0.18.0), usocket (0.9.0.4+, the egao1980 fork: its exported socket constructors), trivial-gray-streams and babel; no cffi (SBCL uses sb-alien, CCL `external-call`, ECL `c-inline`, ABCL java.nio). Tested on SBCL (Linux, macOS, Windows) and on CCL, ECL and ABCL (Linux); Miser by hand (0.1.0 on macOS: 65 of 78 tests; 0.13.0 on Windows, fork d43e4d2: 70 of 88, the TLS tests among them; no Unix sockets or multicast yet). OCI: `ghcr.io/egao1980/cl-systems/io-socket:0.18.0`.
 
 Host names and address literals *(0.11.0)*: a string with a colon, or only digits and dots, is an address literal, parsed strictly by ip-protocol (`"1.2.3.999"`, `"1..2.3"`, `"010.1.1.1"` signal `io-socket-error`). Any other string is looked up, whatever its length (0.10.x took 4- and 16-character names such as `"t.co"` for octet vectors). A failed lookup signals `io-socket-error` with the usocket condition as `io-socket-error-cause`, on every Lisp. A write to a closed or shut stream signals `io-socket-error` at once, not at the next flush.
 
@@ -75,6 +75,7 @@ A binary Gray stream with 64 KiB input and output buffers over a **non-blocking*
 | `close stream &key abort` | Flushes within the write timeout (else `io-close-timeout`; the socket is closed anyway). `:abort t`, or a failed flush, resets the connection (SO_LINGER 0) so close never waits. A thread waiting on the stream is woken first (see `deadline-stream-shutdown`). |
 | `deadline-stream-shutdown stream` | From any thread: `shutdown(2)` both ways and wake every waiter. A read in progress or later returns end of file once buffered octets are used up, `wait-readable` returns T, a write signals `io-socket-error`. The owner still calls `close`. Idempotent. |
 | `*io-deadline*`, `with-io-deadline (seconds)`, `call-with-io-deadline`, `io-deadline-remaining` | Absolute deadline (internal real time). Nested deadlines keep the earliest. On SBCL it also binds `sb-sys:with-deadline`. |
+| `with-io-cancel (token)`, `call-with-io-cancel token thunk` | An event-protocol cancel token (or NIL) for every socket call in the body: a canceled token ends the call with the token's reason. *(0.18.0)* |
 
 ### Listening *(0.5.0)*
 
@@ -150,6 +151,23 @@ Every receive goes into the socket's own 64 KiB buffer first, so the full size o
 ```
 
 **Stopping a waiting thread.** A reader blocked with no timeout (for example a read loop in its own thread) is released by `deadline-stream-shutdown`, or by `close` (prefer `:abort t` from a thread that is not the writer), called from another thread: it returns end of file within milliseconds on every OS. On Unix `shutdown(2)` wakes `poll()`; on Windows, where a local `shutdown()` does not wake `select()`, every wait also watches a per-stream loopback UDP socket that the shutdown sends one datagram to. No polling slices are needed in the caller.
+
+**Cancel tokens** *(0.18.0)*. `with-io-cancel` puts an [event-protocol](https://github.com/egao1980/event-protocol) token (0.10.0+) in force for the calls of this thread:
+
+```lisp
+(let ((token (event-protocol:make-cancel-token)))
+  ;; any thread, or an event loop: (event-protocol:request-cancel token)
+  (stack-io-socket:with-io-cancel (token)
+    (read-byte s)))          ; signals the token's reason (event-canceled by default)
+```
+
+- A waiting call ends within about 0.1 s, a call that starts later at once. Timeouts and `with-io-deadline` work as before; nested tokens all count.
+- Read, accept, UDP receive and `wait-readable` leave the stream, listener or socket usable. Nothing read is lost, except what `read-sequence` had already stored.
+- A canceled write leaves the stream open, but the peer may have a part of the octets. Close it (`:abort t`) unless you know what was sent.
+- A canceled connect or TLS handshake closes its connection. `close` (without `:abort t`) under a canceled token signals the reason and still closes the socket.
+- While a token is in force each wait is cut into 0.1 s steps; without one nothing changes.
+- Not covered: host name lookup, a TCP connect in progress outside SBCL (looked at before and after it), and cl+ssl streams you make yourself on `deadline-stream-fd` (`tls-connect`, `tls-accept` and `with-tls-io` are covered).
+- Use the token's own `:timeout` or `with-io-deadline` for a deadline; the first signals `event-timeout`, the second `io-timeout` with its restart.
 
 **Single-threaded TLS on SBCL, CCL and ECL** *(0.12.0)*. Load `io-socket/tls`. Give cl+ssl the deadline stream itself and keep it wrapped. Each read and write then uses the stream's idle windows and any enclosing `with-io-deadline`. Use `with-tls-io` around one operation so cl+ssl's Lisp BIO passes the original `io-read-timeout` or `io-write-timeout` back to the caller.
 

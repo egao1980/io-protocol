@@ -2,12 +2,13 @@
 
 (defun call-with-tls-io (thunk)
   ;; cl+ssl catches errors in its Lisp BIO and returns to OpenSSL. Signal
-  ;; the original timeout only after the foreign call has unwound.
-  (let ((*tls-timeout* nil))
+  ;; the original timeout, or the reason of a cancel token, only after the
+  ;; foreign call has unwound.
+  (let ((*tls-interrupt* nil))
     (handler-bind (((or cl-stack-ssl:cl+ssl-error cl-stack-ssl:tls-error)
                      (lambda (condition)
                        (declare (ignore condition))
-                       (when *tls-timeout* (error *tls-timeout*)))))
+                       (when *tls-interrupt* (error *tls-interrupt*)))))
       (funcall thunk))))
 
 (defmacro with-tls-io (&body body)
